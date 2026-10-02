@@ -134,22 +134,27 @@ impl<'a, B: Brush> Run<'a, B> {
     ///
     /// This includes the additional advances inserted for word spacing, letter spacing, and, if the
     /// layout has been [aligned](Layout::set_alignment) with [`Justify`](crate::Alignment::Justify), the
-    /// justification.
+    /// justification, and the edges of span boxes (see
+    /// [`TextStyle::inline_start`](crate::TextStyle::inline_start)) placed on the sides of the run.
     pub fn advance(&self) -> f32 {
         let slice = self.line_slice();
-        match self.gaps() {
-            Some(gaps) => gaps
-                .for_cluster_range(slice.shaped_clusters_range())
-                .iter()
-                .zip(slice.shaped_clusters())
-                .map(|(entry, cluster)| cluster.advance + entry.total())
-                .sum(),
-            None => slice
-                .shaped_clusters()
-                .iter()
-                .map(|cluster| cluster.advance)
-                .sum(),
-        }
+        let span_edges = self
+            .line_data
+            .map_or(0., |item| item.span_edges_left + item.span_edges_right);
+        span_edges
+            + match self.gaps() {
+                Some(gaps) => gaps
+                    .for_cluster_range(slice.shaped_clusters_range())
+                    .iter()
+                    .zip(slice.shaped_clusters())
+                    .map(|(entry, cluster)| cluster.advance + entry.total())
+                    .sum::<f32>(),
+                None => slice
+                    .shaped_clusters()
+                    .iter()
+                    .map(|cluster| cluster.advance)
+                    .sum::<f32>(),
+            }
     }
 
     /// Returns the original text range for the run.

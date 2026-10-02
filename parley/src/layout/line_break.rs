@@ -17,6 +17,7 @@ use crate::layout::spacing::{EffectiveSpacing, Justification, Spacing, is_word_s
 use crate::layout::style_metrics::{BoxMetrics, Quantize, StyleMetrics, inline_box_placement};
 use crate::layout::whitespace::{atom_hanging_advance, whitespace_hangs};
 use crate::layout::{BreakReason, Layout, LayoutData, LineData, LineItemData, LineMetrics, Run};
+use crate::span_box::{LineSpanEdge, anchors_in};
 use crate::style::Brush;
 use crate::{BaselineShift, OverflowWrap, TextWrapMode, VerticalAlign, WhiteSpaceCollapse};
 
@@ -31,6 +32,7 @@ use smallvec::SmallVec;
 struct LineLayout {
     lines: Vec<LineData>,
     line_items: Vec<LineItemData>,
+    line_span_edges: Vec<LineSpanEdge>,
     aligned_subtree_offsets: Vec<AlignedSubtreeOffset>,
 }
 
@@ -38,6 +40,7 @@ impl LineLayout {
     fn swap<B: Brush>(&mut self, layout: &mut LayoutData<B>) {
         core::mem::swap(&mut self.lines, &mut layout.lines);
         core::mem::swap(&mut self.line_items, &mut layout.line_items);
+        core::mem::swap(&mut self.line_span_edges, &mut layout.line_span_edges);
         core::mem::swap(
             &mut self.aligned_subtree_offsets,
             &mut layout.aligned_subtree_offsets,
@@ -466,13 +469,10 @@ impl LineBoxMetrics {
         }
         let style = usize::from(style_index);
         let shaped_run = &data.shaped_text.runs()[run_idx];
-        if let Some(run_box) = data.runs[run_idx]
-            .run_box
-            .or_else(|| {
-                let quantize = Quantize::new(data.quantize, data.scale);
-                run_box_metrics(&data.styles[style], shaped_run, quantize)
-            })
-        {
+        if let Some(run_box) = data.runs[run_idx].run_box.or_else(|| {
+            let quantize = Quantize::new(data.quantize, data.scale);
+            run_box_metrics(&data.styles[style], shaped_run, quantize)
+        }) {
             let (baseline_offset, aligned_subtree_root) = data
                 .style_metrics
                 .get(style)
@@ -935,6 +935,30 @@ impl BreakerState {
         }
     }
 
+    /// Add the span boxes with non-zero edges glued to the characters `chars` to the line: following
+    /// CSS 2 § 9.4.2, a line with such a box is not empty, even if none of the box's content is on
+    /// it.
+    #[cold]
+    #[inline(never)]
+    fn add_span_edge_boxes<B: Brush>(
+        &mut self,
+        chars: core::ops::Range<u32>,
+        data: &LayoutData<B>,
+    ) {
+        for anchor in anchors_in(&data.span_edge_anchors, chars) {
+            let span_box = &data.span_boxes[anchor.span_box as usize];
+            if span_box.has_edges() {
+                self.line.box_metrics.add_style(
+                    span_box.style_index,
+                    &data.style_metrics,
+                    &mut self.contributed,
+                    &mut self.subtrees,
+                );
+            }
+        }
+        self.update_max_height_exceeded();
+    }
+
     /// Store the current iteration state so that we can revert to it if we later want to take
     /// the line breaking opportunity at this point.
     #[inline]
@@ -1077,6 +1101,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
         lines.swap(&mut layout.data);
         lines.lines.clear();
         lines.line_items.clear();
+        lines.line_span_edges.clear();
         lines.aligned_subtree_offsets.clear();
         let mut this = Self {
             layout,
@@ -1316,6 +1341,8 @@ impl<'a, B: Brush> BreakLines<'a, B> {
         self.state = state;
         self.lines.truncate(self.state.lines);
         self.lines.line_items.truncate(self.state.items);
+        let span_edges = (self.lines.line_items.last()).map_or(0, |item| item.span_edges.end);
+        self.lines.line_span_edges.truncate(span_edges as usize);
         self.layout.data.reshaped.truncate(self.state.reshaped);
         self.done = false;
     }
@@ -1424,6 +1451,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
             let characters = self.layout.data.shaped_text.characters();
             let run_spacing = run.data.spacing;
             let is_spaced = !run_spacing.is_zero();
+            let has_span_edges = !self.layout.data.span_edge_anchors.is_empty();
             let first = self.state.cluster_idx;
             let clusters = slice.shaped_clusters_in(first..slice.shaped_clusters_range().end);
             // We treat the first shaped cluster of the line as an atom for layout purposes, even if
@@ -1502,6 +1530,19 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                     self.state.mark_line_break_opportunity();
                 }
 
+                // The edges of span boxes are measured together with the shaped cluster they are
+                // glued to. They are not soft wrap opportunities: an opportunity before the
+                // cluster is before the start edges glued to it, and one after it is after the
+                // end edges.
+                let span_edges = if has_span_edges {
+                    self.state
+                        .add_span_edge_boxes(cluster.chars_range(), &self.layout.data);
+                    self.layout.data.span_edge_advance(cluster.chars_range())
+                } else {
+                    0.
+                };
+                advance += span_edges;
+
                 if cluster.has_internal_soft_wrap_opportunity() {
                     self.state.mark_break_opportunity_inside_shaped_cluster(
                         false,
@@ -1558,7 +1599,10 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                     // Case: the shaped cluster is whitespace that hangs.
                     //
                     // We append it to the line, with the whitespace hanging past the end.
-                    if hangs(slice.characters_in(cluster.chars_range()), styles) {
+                    // Whitespace with an edge of a span box glued to it is not at the end of the
+                    // line, and so it doesn't hang.
+                    if span_edges == 0. && hangs(slice.characters_in(cluster.chars_range()), styles)
+                    {
                         if max_height_exceeded {
                             return self.max_height_break_data(line_height);
                         }
@@ -1704,6 +1748,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                         .gaps(whitespace, cluster.is_default_ignorable())
                         .total();
                 }
+                advance += self.layout.data.span_edge_advance(chars.clone());
                 // Note the line may end inside a shaped cluster (e.g., inside a ligature). The line
                 // then gets reshaped.
                 self.state.append_shaped_cluster_to_line(
@@ -1825,6 +1870,9 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                     gaps_start: None,
                     split_off_by_l1: false,
                     reshaped_run: None,
+                    span_edges: Range::default(),
+                    span_edges_left: 0.,
+                    span_edges_right: 0.,
                 });
                 line.item_range = Range::from(run_index..run_index + 1);
             }
@@ -2051,6 +2099,9 @@ fn commit_line<B: Brush>(
                 gaps_start: None,
                 split_off_by_l1: false,
                 reshaped_run: Some(reshaped_run),
+                span_edges: Range::default(),
+                span_edges_left: 0.,
+                span_edges_right: 0.,
             });
         }
 
@@ -2103,6 +2154,9 @@ fn commit_line<B: Brush>(
                 gaps_start: None,
                 split_off_by_l1: false,
                 reshaped_run: None,
+                span_edges: Range::default(),
+                span_edges_left: 0.,
+                span_edges_right: 0.,
             });
         }
 
@@ -2160,6 +2214,18 @@ fn commit_line<B: Brush>(
     // a mix of bidi levels (a mix of LTR and RTL text)
     if needs_reorder && end_item_idx - start_item_idx > 1 {
         reorder_line_items(&mut lines.line_items[start_item_idx..end_item_idx]);
+    }
+    {
+        let line_items = &mut lines.line_items[start_item_idx..end_item_idx];
+        let edges = &mut lines.line_span_edges;
+        if layout.data.span_edge_anchors.is_empty() {
+            let len = edges.len() as u32;
+            for item in line_items {
+                item.span_edges = Range::from(len..len);
+            }
+        } else {
+            place_span_edges(&layout.data, line_items, edges);
+        }
     }
 
     lines.lines.push(LineData {
@@ -2333,6 +2399,11 @@ fn hanging_whitespace<B: Brush>(
         let slice = line_item.slice(&layout.data);
 
         for atom in slice.atoms_end().rev() {
+            // Whitespace with a non-zero edge of a span box glued to it is not at the end of the
+            // line.
+            if layout.data.span_edge_advance(atom.char_range()) != 0. {
+                break 'items;
+            }
             // When line breaking we measured the grapheme with its spacing as a whole. L1
             // reordering may have split the grapheme, in which case we only apply spacing to its
             // first part.
@@ -2467,6 +2538,46 @@ fn reset_trailing_whitespace_bidi_levels<B: Brush>(
             line_items.insert(idx + 1, whitespace);
         }
         return;
+    }
+}
+
+/// Places the edges of span boxes glued to the characters of a line's items on the sides of those
+/// items, after the line's items have been reordered.
+///
+/// An edge glued before a character goes on the logical start side of the item containing it, and
+/// one glued after a character on its logical end side, so that it is reordered together with the
+/// text next to it.
+fn place_span_edges<B: Brush>(
+    data: &LayoutData<B>,
+    line_items: &mut [LineItemData],
+    edges: &mut Vec<LineSpanEdge>,
+) {
+    for item in line_items {
+        let start = edges.len();
+        let anchors = anchors_in(&data.span_edge_anchors, item.slice(data).char_range());
+        let is_rtl = item.is_rtl();
+        let edge = |anchor: &crate::span_box::SpanEdgeAnchor| LineSpanEdge {
+            span_box: anchor.span_box,
+            edge: anchor.edge,
+            left: anchor.after == is_rtl,
+            advance: data.span_boxes[anchor.span_box as usize].edge_advance(anchor.edge),
+        };
+        // The edges on the left in visual order, then those on the right.
+        let (left, right): (SmallVec<[_; 4]>, SmallVec<[_; 4]>) = anchors
+            .iter()
+            .map(edge)
+            .partition(|edge: &LineSpanEdge| edge.left);
+        if is_rtl {
+            edges.extend(left.into_iter().rev());
+            edges.extend(right.into_iter().rev());
+        } else {
+            edges.extend(left);
+            edges.extend(right);
+        }
+        let placed = &edges[start..];
+        item.span_edges_left = placed.iter().filter(|e| e.left).map(|e| e.advance).sum();
+        item.span_edges_right = placed.iter().filter(|e| !e.left).map(|e| e.advance).sum();
+        item.span_edges = Range::from(start as u32..edges.len() as u32);
     }
 }
 

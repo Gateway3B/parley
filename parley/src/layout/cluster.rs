@@ -93,6 +93,8 @@ impl<'a, B: Brush> Cluster<'a, B> {
                     offset += run_advance;
                     continue;
                 }
+                // Skip the edges of span boxes on the left of the run's content.
+                offset += run.line_data.map_or(0., |item| item.span_edges_left);
                 for cluster in run.visual_clusters() {
                     let is_last_cluster = is_last_run && cluster.is_line_right_end_of_run();
                     let cluster_advance = cluster.advance();
@@ -456,6 +458,8 @@ impl<'a, B: Brush> Cluster<'a, B> {
             if run_index != self.run.index as usize {
                 offset += run.advance();
             } else {
+                // The edges of span boxes on the left of the run's content come first.
+                offset += run.line_data.map_or(0., |item| item.span_edges_left);
                 for cluster in run.visual_clusters() {
                     if cluster.grapheme.char_range().start == self.grapheme.char_range().start {
                         break;

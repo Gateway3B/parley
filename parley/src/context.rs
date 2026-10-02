@@ -17,6 +17,7 @@ use super::style::{Brush, FontFeature, TextStyle};
 
 use crate::builder::TreeBuilder;
 use crate::inline_box::{FloatedBox, LayoutInlineBox};
+use crate::span_box::{LayoutSpanBox, SpanBoundary};
 
 use smallvec::SmallVec;
 
@@ -32,6 +33,12 @@ pub struct LayoutContext<B: Brush = [u8; 4]> {
     pub(crate) inline_boxes: Vec<LayoutInlineBox>,
     pub(crate) floated_boxes: Vec<FloatedBox>,
     pub(crate) shaping_splits: Vec<usize>,
+    /// The span boxes of the layout being built. See [`crate::span_box`].
+    pub(crate) span_boxes: Vec<LayoutSpanBox>,
+    /// The positions of the edges of the span boxes that have edges in the layout, in text order.
+    pub(crate) span_boundaries: Vec<SpanBoundary>,
+    /// The closest enclosing span box of each style in the style table.
+    pub(crate) style_span_boxes: Vec<u32>,
 
     // Reusable text analysis
     pub(crate) analyzer: Analyzer,
@@ -59,6 +66,9 @@ impl<B: Brush> LayoutContext<B> {
             inline_boxes: vec![],
             floated_boxes: vec![],
             shaping_splits: Vec::new(),
+            span_boxes: vec![],
+            span_boundaries: vec![],
+            style_span_boxes: vec![],
             inline_objects: vec![],
             analyzer: Analyzer::new(),
             analysis: Analysis::new(),
@@ -196,6 +206,9 @@ impl<B: Brush> LayoutContext<B> {
         self.inline_boxes.clear();
         self.floated_boxes.clear();
         self.shaping_splits.clear();
+        self.span_boxes.clear();
+        self.span_boundaries.clear();
+        self.style_span_boxes.clear();
     }
 }
 

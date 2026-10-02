@@ -544,6 +544,12 @@ impl<'b, B: Brush> TreeBuilder<'b, B> {
             .lcx
             .tree_style_builder
             .finish(&mut self.lcx.style_table, &mut self.lcx.style_runs);
+        self.lcx.tree_style_builder.finish_span_boxes(
+            &mut self.lcx.span_boxes,
+            &mut self.lcx.span_boundaries,
+            &mut self.lcx.style_span_boxes,
+            &mut self.lcx.shaping_splits,
+        );
 
         // Call generic layout builder method
         build_into_layout(layout, &text, self.lcx, self.fcx, self.options);
@@ -695,6 +701,23 @@ fn build_into_layout<B: Brush>(
     core::mem::swap(&mut layout.data.inline_boxes, &mut lcx.inline_boxes);
     layout.data.floated_boxes.clear();
     core::mem::swap(&mut layout.data.floated_boxes, &mut lcx.floated_boxes);
+
+    // Move span boxes into the layout, and anchor their edges to the shaped characters.
+    layout.data.span_boxes.clear();
+    core::mem::swap(&mut layout.data.span_boxes, &mut lcx.span_boxes);
+    layout.data.style_span_boxes.clear();
+    core::mem::swap(&mut layout.data.style_span_boxes, &mut lcx.style_span_boxes);
+    {
+        let data = &mut layout.data;
+        let characters = data.shaped_text.characters();
+        crate::span_box::anchor_span_edges(
+            &lcx.span_boundaries,
+            &data.span_boxes,
+            characters.len() as u32,
+            |index| characters.partition_point(|c| (c.text_byte_start as usize) < index) as u32,
+            &mut data.span_edge_anchors,
+        );
+    }
 
     // Find the shaped clusters of the inline objects, and place their boxes there.
     //

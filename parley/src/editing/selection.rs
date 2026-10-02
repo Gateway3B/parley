@@ -565,22 +565,34 @@ impl Selection {
                 let mut cur_x = start_x;
                 let mut cluster_count = 0;
                 for run in line.runs() {
+                    let (edges_left, edges_right) = run.line_data.map_or((0., 0.), |item| {
+                        (item.span_edges_left, item.span_edges_right)
+                    });
+                    // The edges of span boxes are not selected along with the text.
+                    let mut skip = |advance: f32, cur_x: &mut f64, start_x: &mut f64| {
+                        if advance == 0. {
+                            return;
+                        }
+                        if *cur_x != *start_x {
+                            f(
+                                BoundingBox::new(*start_x, line_min, *cur_x, line_max),
+                                line_ix,
+                            );
+                        }
+                        *cur_x += advance as f64;
+                        *start_x = *cur_x;
+                    };
+                    skip(edges_left, &mut cur_x, &mut start_x);
                     for cluster in run.visual_clusters() {
                         let advance = cluster.advance() as f64;
                         if text_range.contains(&cluster.text_range().start) {
                             cluster_count += 1;
                             cur_x += advance;
                         } else {
-                            if cur_x != start_x {
-                                f(
-                                    BoundingBox::new(start_x, line_min, cur_x, line_max),
-                                    line_ix,
-                                );
-                            }
-                            cur_x += advance;
-                            start_x = cur_x;
+                            skip(advance as f32, &mut cur_x, &mut start_x);
                         }
                     }
+                    skip(edges_right, &mut cur_x, &mut start_x);
                 }
                 let mut end_x = cur_x;
                 if line_ix != line_end_ix || (cluster_count != 0 && metrics.advance == 0.0) {

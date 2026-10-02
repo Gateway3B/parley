@@ -8,6 +8,7 @@ use crate::layout::style_metrics::{BoxMetrics, Quantize, StyleMetrics, inline_bo
 use crate::layout::whitespace::whitespace_hangs;
 use crate::layout::{ContentWidths, LineMetrics, Style};
 use crate::resolve::ResolvedStyle;
+use crate::span_box::{LayoutSpanBox, LineSpanEdge, SpanEdgeAnchor, edge_advance_in};
 use crate::style::Brush;
 use crate::{IndentOptions, LineHeight, OverflowWrap, TextWrapMode, WhiteSpaceCollapse};
 use core::range::Range;
@@ -181,6 +182,14 @@ pub(crate) struct LineItemData {
     /// This will be set for lines whose break falls at a position that is not
     /// [`parley_engine::shape::ShapedCluster::is_safe_to_break_before`].
     pub(crate) reshaped_run: Option<u32>,
+    /// The edges of span boxes placed on the sides of this item, as a range into
+    /// [`LayoutData::line_span_edges`]. Those on the left come first, in visual order, followed by
+    /// those on the right.
+    pub(crate) span_edges: Range<u32>,
+    /// The total advance of the edges of span boxes visually on the left of this item's content.
+    pub(crate) span_edges_left: f32,
+    /// The total advance of the edges of span boxes visually on the right of this item's content.
+    pub(crate) span_edges_right: f32,
 }
 
 impl LineItemData {
@@ -217,6 +226,12 @@ pub(crate) struct LayoutData<B: Brush> {
     pub(crate) style_metrics: Vec<StyleMetrics>,
     pub(crate) inline_boxes: Vec<LayoutInlineBox>,
     pub(crate) floated_boxes: Vec<FloatedBox>,
+    /// The span boxes of the layout. See [`crate::span_box`].
+    pub(crate) span_boxes: Vec<LayoutSpanBox>,
+    /// The closest enclosing span box of each style, or [`NO_SPAN_BOX`](crate::span_box::NO_SPAN_BOX).
+    pub(crate) style_span_boxes: Vec<u32>,
+    /// The characters the edges of the span boxes are glued to, sorted by character.
+    pub(crate) span_edge_anchors: Vec<SpanEdgeAnchor>,
 
     // Output of shaping (input to line breaking)
     pub(crate) shaped_text: ShapedText,
@@ -237,6 +252,8 @@ pub(crate) struct LayoutData<B: Brush> {
     pub(crate) line_items: Vec<LineItemData>,
     /// Reshaped runs of lines
     pub(crate) reshaped: ReshapedText,
+    /// The edges of span boxes placed on the lines. See [`LineItemData::span_edges`].
+    pub(crate) line_span_edges: Vec<LineSpanEdge>,
     /// Position of each aligned subtree rooted at a `vertical-align: top | bottom` style on each line.
     /// The root aligned subtree of each line doesn't have an entry as its offset is trivially zero.
     ///
@@ -273,11 +290,15 @@ impl<B: Brush> Default for LayoutData<B> {
             style_metrics: Vec::new(),
             inline_boxes: Vec::new(),
             floated_boxes: Vec::new(),
+            span_boxes: Vec::new(),
+            style_span_boxes: Vec::new(),
+            span_edge_anchors: Vec::new(),
             shaped_text: ShapedText::new(),
             runs: Vec::new(),
             lines: Vec::new(),
             line_items: Vec::new(),
             reshaped: ReshapedText::new(),
+            line_span_edges: Vec::new(),
             aligned_subtree_offsets: Vec::new(),
             cluster_gaps: Vec::new(),
             alignment_setting: super::Alignment::default(),
@@ -306,11 +327,15 @@ impl<B: Brush> LayoutData<B> {
         self.style_metrics.clear();
         self.inline_boxes.clear();
         self.floated_boxes.clear();
+        self.span_boxes.clear();
+        self.style_span_boxes.clear();
+        self.span_edge_anchors.clear();
         self.shaped_text.clear();
         self.runs.clear();
         self.lines.clear();
         self.line_items.clear();
         self.reshaped.clear();
+        self.line_span_edges.clear();
         self.aligned_subtree_offsets.clear();
         self.cluster_gaps.clear();
         self.alignment_setting = super::Alignment::default();
@@ -332,6 +357,16 @@ impl<B: Brush> LayoutData<B> {
         if let Some(cluster) = layout_box.inline_object_cluster {
             self.shaped_text
                 .set_inline_object_advance(cluster, layout_box.inline_box.width);
+        }
+    }
+
+    /// The total advance of the edges of span boxes glued to the characters `chars`.
+    #[inline(always)]
+    pub(crate) fn span_edge_advance(&self, chars: core::ops::Range<u32>) -> f32 {
+        if self.span_edge_anchors.is_empty() {
+            0.
+        } else {
+            edge_advance_in(&self.span_edge_anchors, &self.span_boxes, chars)
         }
     }
 
@@ -525,10 +560,12 @@ impl ContentWidthsMeasurer {
             let slice = layout_data.shaped_text.run_slice(run_idx as u32);
             let run_spacing = run.spacing;
 
-            if run_spacing.is_zero() {
-                self.measure_text_run::<B, false>(&layout_data.styles, slice, run_spacing);
+            if !layout_data.span_edge_anchors.is_empty() {
+                self.measure_text_run::<B, true>(layout_data, slice, run_spacing);
+            } else if run_spacing.is_zero() {
+                self.measure_text_run::<B, false>(layout_data, slice, run_spacing);
             } else {
-                self.measure_text_run::<B, true>(&layout_data.styles, slice, run_spacing);
+                self.measure_text_run::<B, true>(layout_data, slice, run_spacing);
             }
         }
 
@@ -559,14 +596,16 @@ impl ContentWidthsMeasurer {
     /// [`atom_hanging_advance`](crate::layout::whitespace::atom_hanging_advance).
     ///
     /// With `SPACED`, each atom's spacing gap is added along with its first cluster, as in the line
-    /// breaker. Without `SPACED`, `spacing` is ignored.
+    /// breaker, as are the edges of span boxes glued to each cluster. Without `SPACED`, `spacing`
+    /// and the edges are ignored.
     #[inline(always)]
     fn measure_text_run<B: Brush, const SPACED: bool>(
         &mut self,
-        styles: &[Style<B>],
+        layout_data: &LayoutData<B>,
         slice: ShapedSlice<'_>,
         spacing: Spacing,
     ) {
+        let styles = &layout_data.styles;
         let clusters = slice.shaped_clusters();
         // The cluster index at which nothing has been placed on the current line yet, if any.
         let mut empty_at = if self.line_has_content { usize::MAX } else { 0 };
@@ -606,6 +645,14 @@ impl ContentWidthsMeasurer {
                     .gaps(whitespace, cluster.is_default_ignorable())
                     .total();
             }
+            // The edges of span boxes are not soft wrap opportunities, and whitespace with an edge
+            // glued to it is not at the end of the line.
+            let edges = if SPACED {
+                layout_data.span_edge_advance(cluster.chars_range())
+            } else {
+                0.
+            };
+            advance += edges;
             self.running_min_width += advance;
             self.running_max_width += advance;
 
@@ -622,7 +669,7 @@ impl ContentWidthsMeasurer {
                                 &styles[character.style_index as usize],
                             )
                         }));
-            if hangs {
+            if hangs && edges == 0. {
                 self.running_hanging_whitespace += advance;
                 self.hangs_conditionally =
                     style.white_space_collapse == WhiteSpaceCollapse::Preserve;
