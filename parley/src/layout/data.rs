@@ -8,7 +8,7 @@ use crate::layout::style_metrics::{BoxMetrics, Quantize, StyleMetrics, inline_bo
 use crate::layout::whitespace::whitespace_hangs;
 use crate::layout::{ContentWidths, LineMetrics, Style};
 use crate::resolve::ResolvedStyle;
-use crate::span_box::{LayoutSpanBox, LineSpanEdge, SpanEdgeAnchor, edge_advance_in};
+use crate::span_box::{LayoutSpanBox, LineSpanEdge, NO_SPAN_BOX, SpanEdgeAnchor, edge_advance_in};
 use crate::style::Brush;
 use crate::{IndentOptions, LineHeight, OverflowWrap, TextWrapMode, WhiteSpaceCollapse};
 use core::range::Range;
@@ -368,6 +368,21 @@ impl<B: Brush> LayoutData<B> {
         } else {
             edge_advance_in(&self.span_edge_anchors, &self.span_boxes, chars)
         }
+    }
+
+    /// The span box that directly contains a line item, or [`NO_SPAN_BOX`].
+    ///
+    /// A text run can cover several span boxes, but only ones without edges, as text is shaped
+    /// apart at the edges of span boxes. The closest span box with edges is then the same for all
+    /// of the item.
+    pub(crate) fn line_item_span_box(&self, item: &LineItemData) -> u32 {
+        let Some(cluster) = item.slice(self).shaped_clusters().first() else {
+            return NO_SPAN_BOX;
+        };
+        self.style_span_boxes
+            .get(usize::from(cluster.style_index))
+            .copied()
+            .unwrap_or(NO_SPAN_BOX)
     }
 
     /// Processes a shaped run into [`RunData`].

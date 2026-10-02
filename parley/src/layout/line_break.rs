@@ -17,7 +17,7 @@ use crate::layout::spacing::{EffectiveSpacing, Justification, Spacing, is_word_s
 use crate::layout::style_metrics::{BoxMetrics, Quantize, StyleMetrics, inline_box_placement};
 use crate::layout::whitespace::{atom_hanging_advance, whitespace_hangs};
 use crate::layout::{BreakReason, Layout, LayoutData, LineData, LineItemData, LineMetrics, Run};
-use crate::span_box::{LineSpanEdge, anchors_in};
+use crate::span_box::{LineSpanEdge, NO_SPAN_BOX, SpanEdge, anchors_in};
 use crate::style::Brush;
 use crate::{BaselineShift, OverflowWrap, TextWrapMode, VerticalAlign, WhiteSpaceCollapse};
 
@@ -2544,39 +2544,111 @@ fn reset_trailing_whitespace_bidi_levels<B: Brush>(
 /// Places the edges of span boxes glued to the characters of a line's items on the sides of those
 /// items, after the line's items have been reordered.
 ///
-/// An edge glued before a character goes on the logical start side of the item containing it, and
-/// one glued after a character on its logical end side, so that it is reordered together with the
-/// text next to it.
+/// As in CSS (CSS 2 § 8.6), edges are placed in visual order, in the direction of the paragraph:
+/// a start edge goes before the first item of its span box on the line in the paragraph's
+/// direction, and an end edge after the last. Reordering can thus not leave an edge in the middle
+/// of the content of its span box, or on the wrong side of it. The edges of a span box without
+/// content go on the side of the item holding the character they are glued to.
 fn place_span_edges<B: Brush>(
     data: &LayoutData<B>,
     line_items: &mut [LineItemData],
     edges: &mut Vec<LineSpanEdge>,
 ) {
-    for item in line_items {
-        let start = edges.len();
-        let anchors = anchors_in(&data.span_edge_anchors, item.slice(data).char_range());
-        let is_rtl = item.is_rtl();
-        let edge = |anchor: &crate::span_box::SpanEdgeAnchor| LineSpanEdge {
-            span_box: anchor.span_box,
-            edge: anchor.edge,
-            left: anchor.after == is_rtl,
-            advance: data.span_boxes[anchor.span_box as usize].edge_advance(anchor.edge),
-        };
-        // The edges on the left in visual order, then those on the right.
-        let (left, right): (SmallVec<[_; 4]>, SmallVec<[_; 4]>) = anchors
-            .iter()
-            .map(edge)
-            .partition(|edge: &LineSpanEdge| edge.left);
-        if is_rtl {
-            edges.extend(left.into_iter().rev());
-            edges.extend(right.into_iter().rev());
-        } else {
-            edges.extend(left);
-            edges.extend(right);
+    let is_rtl = data.base_level.is_rtl();
+    // The span box directly containing each item.
+    let item_span_boxes: SmallVec<[u32; 8]> = line_items
+        .iter()
+        .map(|item| data.line_item_span_box(item))
+        .collect();
+    // Whether the item `index` is inside of `span_box`.
+    let is_within = |index: usize, span_box: u32| {
+        let mut item_box = item_span_boxes[index];
+        while item_box != NO_SPAN_BOX {
+            if item_box == span_box {
+                return true;
+            }
+            item_box = data.span_boxes[item_box as usize].parent;
         }
-        let placed = &edges[start..];
-        item.span_edges_left = placed.iter().filter(|e| e.left).map(|e| e.advance).sum();
-        item.span_edges_right = placed.iter().filter(|e| !e.left).map(|e| e.advance).sum();
+        false
+    };
+    // Items that take up no space (e.g. ones made up of bidi control characters) are only what the
+    // edges are placed next to if there is nothing else.
+    let is_empty = |item: &LineItemData| {
+        let slice = item.slice(data);
+        slice
+            .shaped_clusters()
+            .iter()
+            .all(|cluster| cluster.advance == 0.)
+    };
+
+    // (item, whether on the left, order on that side, edge)
+    let mut placed: SmallVec<[(usize, bool, usize, LineSpanEdge); 8]> = SmallVec::new();
+    for (index, item) in line_items.iter().enumerate() {
+        let anchors = anchors_in(&data.span_edge_anchors, item.slice(data).char_range());
+        for anchor in anchors {
+            let span_box = &data.span_boxes[anchor.span_box as usize];
+            // Whether the edge goes on the side the paragraph's direction starts from.
+            let at_start = if span_box.text_range.is_empty() {
+                !anchor.after
+            } else {
+                anchor.edge == SpanEdge::Start
+            };
+            let target = if span_box.text_range.is_empty() {
+                index
+            } else {
+                let within = |content_only: bool| {
+                    let mut items = (0..line_items.len()).filter(|&i| {
+                        is_within(i, anchor.span_box)
+                            && (!content_only || !is_empty(&line_items[i]))
+                    });
+                    let first = items.next()?;
+                    let last = items.next_back().unwrap_or(first);
+                    Some((first, last))
+                };
+                match within(true).or_else(|| within(false)) {
+                    // The items are in visual order, from left to right.
+                    Some((leftmost, rightmost)) => {
+                        if at_start != is_rtl {
+                            leftmost
+                        } else {
+                            rightmost
+                        }
+                    }
+                    None => index,
+                }
+            };
+            // The anchors are in text order, so the order of the edges on either side follows
+            // the text in the paragraph's direction.
+            let order = edges.len() + placed.len();
+            placed.push((
+                target,
+                at_start != is_rtl,
+                if is_rtl { usize::MAX - order } else { order },
+                LineSpanEdge {
+                    span_box: anchor.span_box,
+                    edge: anchor.edge,
+                    left: at_start != is_rtl,
+                    advance: span_box.edge_advance(anchor.edge),
+                },
+            ));
+        }
+    }
+    // The edges of each item, those on the left first.
+    placed.sort_by_key(|&(item, left, order, _)| (item, !left, order));
+
+    let mut placed = placed.into_iter().peekable();
+    for (index, item) in line_items.iter_mut().enumerate() {
+        let start = edges.len();
+        item.span_edges_left = 0.;
+        item.span_edges_right = 0.;
+        while let Some((_, _, _, edge)) = placed.next_if(|placed| placed.0 == index) {
+            if edge.left {
+                item.span_edges_left += edge.advance;
+            } else {
+                item.span_edges_right += edge.advance;
+            }
+            edges.push(edge);
+        }
         item.span_edges = Range::from(start as u32..edges.len() as u32);
     }
 }

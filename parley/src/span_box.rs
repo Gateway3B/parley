@@ -117,14 +117,28 @@ pub(crate) fn anchor_span_edges(
     if char_count == 0 {
         return;
     }
+    // Whether a start edge of a span box with content was seen at the current position, which
+    // then stays with the content following it.
+    let mut pending_start: Option<usize> = None;
     for boundary in boundaries {
         let span_box = &span_boxes[boundary.span_box as usize];
         let char = char_at_byte(boundary.index);
         let is_empty = span_box.text_range.is_empty();
+        if pending_start.is_some_and(|index| index != boundary.index) {
+            pending_start = None;
+        }
         // The start edge stays with the content following it, and the end edge with the content
-        // preceding it. Both edges of a span box without content stay with the content following
-        // it.
-        let after = boundary.edge == SpanEdge::End && !is_empty;
+        // preceding it. A span box without content has no content of its own for its edges to
+        // stay with: it stays with the content preceding it, unless it directly follows the start
+        // edge of a span box that has content, which stays with the content following it.
+        let after = match boundary.edge {
+            SpanEdge::Start if !is_empty => {
+                pending_start = Some(boundary.index);
+                false
+            }
+            SpanEdge::End if !is_empty => true,
+            _ => pending_start.is_none(),
+        };
         let (char, after) = if after && char == 0 {
             (0, false)
         } else if !after && char >= char_count {
