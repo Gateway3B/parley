@@ -2,21 +2,19 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 use crate::BaselineShift;
-use crate::WhiteSpaceCollapse;
 use crate::inline_box::inline_object_box_index;
 use crate::layout::data::BreakReason;
-use crate::layout::data::{LineData, LineItemData};
+use crate::layout::data::LineData;
 use crate::layout::layout::Layout;
 use crate::layout::run::Run;
-use crate::layout::spacing::{EffectiveSpacing, Gaps, Justification};
-use crate::layout::whitespace::atom_hanging_advance;
+use crate::layout::spacing::Gaps;
 use crate::layout::{SpanMetrics, Style};
 use crate::span_box::{NO_SPAN_BOX, SpanEdge};
 use crate::style::Brush;
 
 use core::ops::Range;
 use parley_engine::Glyph;
-use parley_engine::shape::{ShapedCluster, Whitespace};
+use parley_engine::shape::ShapedCluster;
 use smallvec::SmallVec;
 
 /// Line in a text layout.
@@ -275,7 +273,7 @@ impl<'a, B: Brush> Line<'a, B> {
         // Collapsible whitespace hanging past the end of the line is not part of any fragment
         // (preserved whitespace is). It is at the end of the line in the paragraph's direction.
         let is_rtl = data.base_level.is_rtl();
-        let hanging = self.collapsible_hanging_advance();
+        let hanging = self.data.metrics.collapsible_hanging_advance;
         if hanging != 0. {
             let (content_start, content_end) = if is_rtl {
                 ((line_start + hanging).min(x), x)
@@ -354,70 +352,6 @@ impl<'a, B: Brush> Line<'a, B> {
             });
         }
         fragments
-    }
-
-    /// The advance of the collapsible whitespace hanging at the end of the line.
-    ///
-    /// This leaves out hanging whitespace that is preserved or that does not collapse, like the
-    /// ideographic space, and collapsible whitespace before it.
-    fn collapsible_hanging_advance(&self) -> f32 {
-        let data = &self.layout.data;
-        let hanging = self.data.metrics.hanging_advance.max(0.);
-        if hanging == 0. {
-            return 0.;
-        }
-        let is_rtl = data.base_level.is_rtl();
-        let line_items = &data.line_items[self.data.item_range];
-        // Hanging whitespace is at the end of the line in the paragraph's direction.
-        let (mut forward, mut backward);
-        let items: &mut dyn Iterator<Item = &LineItemData> = if is_rtl {
-            forward = line_items.iter();
-            &mut forward
-        } else {
-            backward = line_items.iter().rev();
-            &mut backward
-        };
-        let mut advance = 0.;
-        'items: for line_item in items {
-            // Whitespace before a non-zero edge of a span box is not at the end of the line.
-            let edges = if is_rtl {
-                line_item.span_edges_left
-            } else {
-                line_item.span_edges_right
-            };
-            if edges != 0. {
-                break;
-            }
-            let spacing =
-                EffectiveSpacing::new(data.runs[line_item.index].spacing, Justification::NONE);
-            let slice = line_item.slice(data);
-            for atom in slice.atoms_end().rev() {
-                let whitespace = atom.shaped_clusters()[0].whitespace();
-                let collapse = atom
-                    .shaped_clusters()
-                    .last()
-                    .and_then(|cluster| data.styles.get(usize::from(cluster.style_index)))
-                    .map(|style| style.white_space_collapse);
-                let is_collapsible = match whitespace {
-                    Whitespace::Newline => true,
-                    Whitespace::Space | Whitespace::Tab => matches!(
-                        collapse,
-                        Some(WhiteSpaceCollapse::Collapse | WhiteSpaceCollapse::PreserveBreaks)
-                    ),
-                    _ => false,
-                };
-                if !is_collapsible || data.span_edge_advance(atom.char_range()) != 0. {
-                    break 'items;
-                }
-                let (atom_advance, all_hang) =
-                    atom_hanging_advance(slice, &atom, &data.styles, spacing);
-                advance += atom_advance;
-                if !all_hang {
-                    break 'items;
-                }
-            }
-        }
-        advance.clamp(0., hanging)
     }
 }
 
