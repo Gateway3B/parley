@@ -34,7 +34,9 @@ repository = "https://github.com/linebender/parley"
 
 [workspace.dependencies]
 # Local crates
-parlance = { version = "0.1.2", default-features = false, path = "parlance" }
+# g3: the published crate, so that other crates that use `parlance` (Stylo) share its types
+# with this fork when it is used as a git dependency.
+parlance = { version = "0.1.2", default-features = false }
 fontique = { version = "0.14.0", default-features = false, path = "fontique" }
 parley = { version = "0.14.0", default-features = false, path = "parley" }
 parley_data = { version = "0.14.0", path = "parley_data", default-features = false }
