@@ -686,7 +686,7 @@ fn build_into_layout<B: Brush>(
         fcx,
         &lcx.style_table,
         &mut lcx.scx,
-        options.quantize,
+        crate::layout::style_metrics::Quantize::new(options.quantize, options.scale),
         &mut layout.data.style_metrics,
     );
 

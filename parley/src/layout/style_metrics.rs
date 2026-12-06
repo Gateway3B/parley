@@ -98,6 +98,41 @@ pub(crate) struct StyleMetrics {
     pub(crate) font_size: f32,
 }
 
+/// Whether a layout's metrics are rounded, and to what.
+///
+/// Positions (line tops, baselines, baseline shifts) are rounded to layout units, which are
+/// device pixels. A font's own metrics are rounded to whole *unscaled* pixels instead: `scale`
+/// layout units, a CSS pixel in a browser. Blink and WebKit round a font's ascent, descent and
+/// line gap before the device scale factor is applied, so a `line-height: normal` line is a whole
+/// number of CSS pixels tall on every display and a page keeps its layout from one scale factor to
+/// the next. Rounding them to device pixels instead makes a 12px line 13.5px tall at 2x where a
+/// browser makes it 15px.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Quantize {
+    /// Whether anything is rounded.
+    pub(crate) enabled: bool,
+    /// The layout's display scale: the size of an unscaled pixel in layout units.
+    scale: f32,
+}
+
+impl Quantize {
+    pub(crate) fn new(enabled: bool, scale: f32) -> Self {
+        Self { enabled, scale }
+    }
+
+    /// `value`, a font's ascent, descent or line gap in layout units, rounded to a whole number
+    /// of unscaled pixels when quantizing.
+    pub(crate) fn font_metric(self, value: f32) -> f32 {
+        if !self.enabled {
+            value
+        } else if self.scale.is_finite() && self.scale > 0. {
+            (value / self.scale).round() * self.scale
+        } else {
+            value.round()
+        }
+    }
+}
+
 /// Resolve the [`StyleMetrics`] of every style in `styles`, in table order.
 ///
 /// Relies on the style table being ordered parent-first (`style.parent <= index`), which both
@@ -107,7 +142,7 @@ pub(crate) fn resolve_style_metrics<B: Brush>(
     fcx: &mut FontContext,
     styles: &[ResolvedStyle<B>],
     shaper: &mut Shaper,
-    quantize: bool,
+    quantize: Quantize,
     out: &mut Vec<StyleMetrics>,
 ) {
     out.clear();
@@ -160,7 +195,7 @@ pub(crate) fn resolve_style_metrics<B: Brush>(
                 metrics.exact_baseline_offset = parent.exact_baseline_offset + shift;
                 // Rounded once from the accumulated offset (not per level) so the total error
                 // stays within half a pixel.
-                metrics.baseline_offset = if quantize {
+                metrics.baseline_offset = if quantize.enabled {
                     metrics.exact_baseline_offset.round()
                 } else {
                     metrics.exact_baseline_offset
@@ -194,16 +229,13 @@ impl BoxMetrics {
     /// The box of `font` expanded to `line_height`.
     ///
     /// The half-leading is distributed as in CSS 2 §10.8.1. With `quantize`, ascent and descent
-    /// are rounded to whole pixels and the leading above the baseline is floored, mirroring how
-    /// text runs are placed.
-    pub(crate) fn from_font(font: &FontMetrics, line_height: f32, quantize: bool) -> Self {
-        let (ascent, descent) = if quantize {
-            (font.ascent.round(), font.descent.round())
-        } else {
-            (font.ascent, font.descent)
-        };
+    /// are rounded to whole unscaled pixels (see [`Quantize`]) and the leading above the baseline
+    /// is floored to a layout unit, mirroring how text runs are placed.
+    pub(crate) fn from_font(font: &FontMetrics, line_height: f32, quantize: Quantize) -> Self {
+        let ascent = quantize.font_metric(font.ascent);
+        let descent = quantize.font_metric(font.descent);
         let half_leading = (line_height - (ascent + descent)) / 2.;
-        let over = if quantize {
+        let over = if quantize.enabled {
             ascent + half_leading.floor()
         } else {
             ascent + half_leading
@@ -230,7 +262,7 @@ impl StyleMetrics {
     /// The font-derived metrics of a span box: its [`BoxMetrics`] and x-height. The remaining
     /// fields describe the box's place in the style tree and are filled in by
     /// [`resolve_style_metrics`].
-    fn from_font(font: &FontMetrics, line_height: f32, quantize: bool) -> Self {
+    fn from_font(font: &FontMetrics, line_height: f32, quantize: Quantize) -> Self {
         let box_metrics = BoxMetrics::from_font(font, line_height, quantize);
         // Fonts without an `OS/2.sxHeight` get the same estimate Gecko and Blink use
         // (`DEFAULT_XHEIGHT_FACTOR`); css-inline-3 §A.2 suggests measuring the `x` glyph or
@@ -239,7 +271,7 @@ impl StyleMetrics {
         Self {
             ascent: box_metrics.ascent,
             descent: box_metrics.descent,
-            x_height: if quantize { x_height.round() } else { x_height },
+            x_height: if quantize.enabled { x_height.round() } else { x_height },
             over: box_metrics.over,
             under: box_metrics.under,
             baseline_offset: 0.,

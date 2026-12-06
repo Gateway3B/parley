@@ -291,6 +291,39 @@ fn quantized_metrics_are_whole_pixels() {
     assert_eq!(root.under.fract(), 0.);
 }
 
+/// A font's metrics are rounded to whole *unscaled* pixels, so a `line-height: normal` line is
+/// the same number of (CSS) pixels tall at every display scale, as in Blink and WebKit.
+#[test]
+fn quantized_font_metrics_do_not_depend_on_the_scale() {
+    let mut fcx = create_font_context();
+    let mut lcx: LayoutContext<ColorBrush> = LayoutContext::new();
+    let root = TextStyle {
+        line_height: LineHeight::MetricsRelative(1.),
+        ..root_style()
+    };
+    let mut line_height = |font_size: f32, scale: f32| {
+        let root = TextStyle {
+            font_size,
+            ..root.clone()
+        };
+        let mut builder = lcx.tree_builder(&mut fcx, scale, true, &root);
+        builder.push_text("x");
+        let (mut layout, _) = builder.build();
+        layout.break_all_lines(None);
+        let root = metrics(&layout)[0];
+        assert_eq!((root.ascent / scale).fract(), 0., "ascent at {font_size}px, {scale}x");
+        assert_eq!((root.descent / scale).fract(), 0., "descent at {font_size}px, {scale}x");
+        layout.lines().next().unwrap().metrics().line_height / scale
+    };
+    for font_size in [11., 12., 13., 15., 17.] {
+        let at_1x = line_height(font_size, 1.);
+        assert_eq!(at_1x.fract(), 0.);
+        for scale in [1.5, 2., 2.625, 3.] {
+            assert_eq!(line_height(font_size, scale), at_1x, "{font_size}px at {scale}x");
+        }
+    }
+}
+
 #[test]
 fn line_with_only_floated_boxes_is_invisible() {
     let mut fcx = create_font_context();

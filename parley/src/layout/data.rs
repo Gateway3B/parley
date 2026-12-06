@@ -4,7 +4,7 @@
 use crate::FloatedBox;
 use crate::inline_box::LayoutInlineBox;
 use crate::layout::spacing::{Gaps, Justification, Spacing};
-use crate::layout::style_metrics::{BoxMetrics, StyleMetrics, inline_box_placement};
+use crate::layout::style_metrics::{BoxMetrics, Quantize, StyleMetrics, inline_box_placement};
 use crate::layout::whitespace::whitespace_hangs;
 use crate::layout::{ContentWidths, LineMetrics, Style};
 use crate::resolve::ResolvedStyle;
@@ -53,7 +53,7 @@ pub(crate) struct RunData {
 pub(crate) fn run_box_metrics<B: Brush>(
     style: &Style<B>,
     shaped_run: &ShapedRun,
-    quantize: bool,
+    quantize: Quantize,
 ) -> Option<BoxMetrics> {
     match style.line_height {
         LineHeight::MetricsRelative(_) => {
@@ -356,7 +356,7 @@ impl<B: Brush> LayoutData<B> {
         let line_height = self.styles[style_index as usize].line_height.resolve(
             shaped_run.font_size,
             &shaped_run.font_metrics,
-            self.quantize,
+            Quantize::new(self.quantize, self.scale),
         );
 
         // The run's box metrics, if it's uniform across all the styles within the run. A run's box
@@ -374,7 +374,7 @@ impl<B: Brush> LayoutData<B> {
                 run_box_metrics(
                     &self.styles[usize::from(first_style)],
                     shaped_run,
-                    self.quantize,
+                    Quantize::new(self.quantize, self.scale),
                 )
             } else {
                 None

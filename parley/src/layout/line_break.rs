@@ -14,7 +14,7 @@ use crate::inline_box::{LayoutInlineBox, inline_object_box_index};
 use crate::layout::Style;
 use crate::layout::data::{AlignedSubtreeOffset, run_box_metrics};
 use crate::layout::spacing::{EffectiveSpacing, Justification, Spacing, is_word_separator};
-use crate::layout::style_metrics::{BoxMetrics, StyleMetrics, inline_box_placement};
+use crate::layout::style_metrics::{BoxMetrics, Quantize, StyleMetrics, inline_box_placement};
 use crate::layout::whitespace::{atom_hanging_advance, whitespace_hangs};
 use crate::layout::{BreakReason, Layout, LayoutData, LineData, LineItemData, LineMetrics, Run};
 use crate::style::Brush;
@@ -468,7 +468,10 @@ impl LineBoxMetrics {
         let shaped_run = &data.shaped_text.runs()[run_idx];
         if let Some(run_box) = data.runs[run_idx]
             .run_box
-            .or_else(|| run_box_metrics(&data.styles[style], shaped_run, data.quantize))
+            .or_else(|| {
+                let quantize = Quantize::new(data.quantize, data.scale);
+                run_box_metrics(&data.styles[style], shaped_run, quantize)
+            })
         {
             let (baseline_offset, aligned_subtree_root) = data
                 .style_metrics

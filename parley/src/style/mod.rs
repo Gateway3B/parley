@@ -23,6 +23,7 @@ pub use fontique::Language;
 pub use parlance::{LineBreak, OverflowWrap, TextWrapMode, WordBreak};
 pub use styleset::StyleSet;
 
+use crate::layout::style_metrics::Quantize;
 use crate::util::nearly_eq;
 
 /// Whitespace collapsing and hanging behavior.
@@ -112,18 +113,19 @@ impl LineHeight {
 
     /// The line height in layout units for text set in a font with `metrics` at `font_size`.
     ///
-    /// With `quantize`, the font's ascent, descent and leading are each rounded to whole pixels
-    /// before being summed for [`MetricsRelative`](Self::MetricsRelative), as browsers do for
-    /// `line-height: normal`, so that such lines are a whole number of pixels tall.
-    pub(crate) fn resolve(self, font_size: f32, metrics: &FontMetrics, quantize: bool) -> f32 {
+    /// With `quantize`, the font's ascent, descent and leading are each rounded to whole unscaled
+    /// pixels before being summed for [`MetricsRelative`](Self::MetricsRelative), as browsers do
+    /// for `line-height: normal`, so that such lines are a whole number of (CSS) pixels tall
+    /// whatever the display scale.
+    pub(crate) fn resolve(self, font_size: f32, metrics: &FontMetrics, quantize: Quantize) -> f32 {
         match self {
             Self::Absolute(value) => value,
             Self::FontSizeRelative(value) => value * font_size,
-            Self::MetricsRelative(value) if quantize => {
-                (metrics.ascent.round() + metrics.descent.round() + metrics.leading.round()) * value
-            }
             Self::MetricsRelative(value) => {
-                (metrics.ascent + metrics.descent + metrics.leading) * value
+                (quantize.font_metric(metrics.ascent)
+                    + quantize.font_metric(metrics.descent)
+                    + quantize.font_metric(metrics.leading))
+                    * value
             }
         }
     }
