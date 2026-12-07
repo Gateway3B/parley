@@ -292,7 +292,7 @@ fn quantized_metrics_are_whole_pixels() {
 }
 
 /// A font's metrics are rounded to whole *unscaled* pixels, so a `line-height: normal` line is
-/// the same number of (CSS) pixels tall at every display scale, as in Blink and WebKit.
+/// the same number of (CSS) pixels tall at every display scale, as in Blink and `WebKit`.
 #[test]
 fn quantized_font_metrics_do_not_depend_on_the_scale() {
     let mut fcx = create_font_context();
@@ -311,15 +311,27 @@ fn quantized_font_metrics_do_not_depend_on_the_scale() {
         let (mut layout, _) = builder.build();
         layout.break_all_lines(None);
         let root = metrics(&layout)[0];
-        assert_eq!((root.ascent / scale).fract(), 0., "ascent at {font_size}px, {scale}x");
-        assert_eq!((root.descent / scale).fract(), 0., "descent at {font_size}px, {scale}x");
+        assert_eq!(
+            (root.ascent / scale).fract(),
+            0.,
+            "ascent at {font_size}px, {scale}x"
+        );
+        assert_eq!(
+            (root.descent / scale).fract(),
+            0.,
+            "descent at {font_size}px, {scale}x"
+        );
         layout.lines().next().unwrap().metrics().line_height / scale
     };
     for font_size in [11., 12., 13., 15., 17.] {
         let at_1x = line_height(font_size, 1.);
         assert_eq!(at_1x.fract(), 0.);
         for scale in [1.5, 2., 2.625, 3.] {
-            assert_eq!(line_height(font_size, scale), at_1x, "{font_size}px at {scale}x");
+            assert_eq!(
+                line_height(font_size, scale),
+                at_1x,
+                "{font_size}px at {scale}x"
+            );
         }
     }
 }

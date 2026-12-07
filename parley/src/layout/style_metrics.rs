@@ -102,7 +102,7 @@ pub(crate) struct StyleMetrics {
 ///
 /// Positions (line tops, baselines, baseline shifts) are rounded to layout units, which are
 /// device pixels. A font's own metrics are rounded to whole *unscaled* pixels instead: `scale`
-/// layout units, a CSS pixel in a browser. Blink and WebKit round a font's ascent, descent and
+/// layout units, a CSS pixel in a browser. Blink and `WebKit` round a font's ascent, descent and
 /// line gap before the device scale factor is applied, so a `line-height: normal` line is a whole
 /// number of CSS pixels tall on every display and a page keeps its layout from one scale factor to
 /// the next. Rounding them to device pixels instead makes a 12px line 13.5px tall at 2x where a
@@ -271,7 +271,11 @@ impl StyleMetrics {
         Self {
             ascent: box_metrics.ascent,
             descent: box_metrics.descent,
-            x_height: if quantize.enabled { x_height.round() } else { x_height },
+            x_height: if quantize.enabled {
+                x_height.round()
+            } else {
+                x_height
+            },
             over: box_metrics.over,
             under: box_metrics.under,
             baseline_offset: 0.,
