@@ -153,8 +153,8 @@ impl<'b, B: Brush> RangedBuilder<'b, B> {
 /// Builder for constructing a text layout from a style table and
 /// indexed style runs.
 ///
-/// A pushed style with a non-zero [`TextStyle::inline_start`] or [`TextStyle::inline_end`]
-/// generates a span box (see [`Line::span_fragments`](crate::Line::span_fragments)) that covers
+/// A style pushed with [`Self::push_span_style`], or with a non-zero
+/// [`TextStyle::inline_start`] or [`TextStyle::inline_end`], generates a span box (see [`Line::span_fragments`](crate::Line::span_fragments)) that covers
 /// the runs of that style and of the styles nested in it (through the `parent` of
 /// [`Self::push_style`]). Each such span therefore needs a style of its own. To place a span
 /// without content, push an empty run with its style.
@@ -210,6 +210,32 @@ impl<'b, B: Brush> StyleRunBuilder<'b, B> {
         assert!(style_index <= u16::MAX as usize, "too many styles");
         self.lcx.style_table.push(resolved);
         style_index as u16
+    }
+
+    /// Adds the style of a span to the shared style table and returns its index.
+    ///
+    /// This is [`Self::push_style`], except that the style always generates a span box, even if
+    /// both its [`TextStyle::inline_start`] and [`TextStyle::inline_end`] are zero. The span's
+    /// fragments on each line are then reported by
+    /// [`Line::span_fragments`](crate::Line::span_fragments), like those of a span pushed to a
+    /// [`TreeBuilder`].
+    ///
+    /// Text is only shaped apart at the span's edges if one of them is non-zero, so a span
+    /// without edges doesn't affect shaping (e.g., ligatures and cursive joining across it). Only
+    /// non-zero edges can be resized after building (see
+    /// [`Layout::span_edges_mut`](crate::Layout::span_edges_mut)).
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::push_style`].
+    pub fn push_span_style<'family, 'settings>(
+        &mut self,
+        style: TextStyle<'family, 'settings, B>,
+        parent: Option<u16>,
+    ) -> u16 {
+        let style_index = self.push_style(style, parent);
+        self.lcx.span_styles.push(style_index);
+        style_index
     }
 
     /// Adds a style derived from a previously pushed style `base_style_index` by applying
@@ -405,6 +431,7 @@ impl<'b, B: Brush> StyleRunBuilder<'b, B> {
         crate::span_box::span_boxes_from_style_runs(
             &self.lcx.style_table,
             &self.lcx.style_runs,
+            &self.lcx.span_styles,
             &mut self.lcx.span_boxes,
             &mut self.lcx.span_boundaries,
             &mut self.lcx.style_span_boxes,

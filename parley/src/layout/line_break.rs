@@ -1677,6 +1677,16 @@ impl<'a, B: Brush> BreakLines<'a, B> {
             return self.yield_floated_box();
         }
 
+        // Without any text, the edges of span boxes have nothing to be glued to. They are then all
+        // on the only line.
+        if self.layout.data.shaped_text.characters().is_empty()
+            && !self.layout.data.span_edge_anchors.is_empty()
+        {
+            let data = &self.layout.data;
+            self.state.line.x += data.span_edge_advance(0..1);
+            self.state.add_span_edge_boxes(0..1, data);
+        }
+
         self.done = true;
         self.start_new_line(BreakReason::None, max_advance, line_indent)
     }
@@ -2629,6 +2639,10 @@ fn place_span_edges<B: Brush>(
                     edge: anchor.edge,
                     left: at_start != is_rtl,
                     advance: span_box.edge_advance(anchor.edge),
+                    // Text isn't shaped apart at the edges of a span box without content or edges,
+                    // so they can be in the middle of the item.
+                    within: (span_box.text_range.is_empty() && !span_box.is_split)
+                        .then_some((anchor.char, anchor.after)),
                 },
             ));
         }
@@ -2642,7 +2656,9 @@ fn place_span_edges<B: Brush>(
         item.span_edges_left = 0.;
         item.span_edges_right = 0.;
         while let Some((_, _, _, edge)) = placed.next_if(|placed| placed.0 == index) {
-            if edge.left {
+            if edge.within.is_some() {
+                // These have no advance.
+            } else if edge.left {
                 item.span_edges_left += edge.advance;
             } else {
                 item.span_edges_right += edge.advance;

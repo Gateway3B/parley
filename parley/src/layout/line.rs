@@ -9,7 +9,7 @@ use crate::layout::layout::Layout;
 use crate::layout::run::Run;
 use crate::layout::spacing::Gaps;
 use crate::layout::{SpanMetrics, Style};
-use crate::span_box::{NO_SPAN_BOX, SpanEdge};
+use crate::span_box::{LineSpanEdge, NO_SPAN_BOX, SpanEdge};
 use crate::style::Brush;
 
 use core::ops::Range;
@@ -237,7 +237,9 @@ impl<'a, B: Brush> Line<'a, B> {
                              x: &mut f32,
                              extents: &mut SmallVec<[Extent; 8]>,
                              left: bool| {
-                for span_edge in span_edges.iter().filter(|e| e.left == left) {
+                for span_edge in
+                    (span_edges.iter()).filter(|e| e.left == left && e.within.is_none())
+                {
                     let end = *x + span_edge.advance;
                     if let Some(index) = grow(extents, span_edge.span_box, *x, end) {
                         if span_edge.edge == SpanEdge::Start {
@@ -250,6 +252,39 @@ impl<'a, B: Brush> Line<'a, B> {
                 }
             };
             add_edges(&mut grow, &mut x, &mut extents, true);
+            // The edges in the middle of the item's content (see `LineSpanEdge::within`), and
+            // whether they are visually before the cluster holding their character.
+            let is_item_rtl = line_item.is_rtl();
+            let within = |chars: Range<u32>, before: bool| {
+                span_edges.iter().filter(move |e| {
+                    e.within.is_some_and(|(char, after)| {
+                        chars.contains(&char) && (after == is_item_rtl) == before
+                    })
+                })
+            };
+            let has_within = span_edges.iter().any(|e| e.within.is_some());
+            // Adds the edges in `edges`, which are at `x`, ending the current piece of content
+            // there.
+            let add_within =
+                |grow: &mut Grow<'_>,
+                 extents: &mut SmallVec<[Extent; 8]>,
+                 current: &mut Option<(u16, f32)>,
+                 x: f32,
+                 edges: &mut dyn Iterator<Item = &LineSpanEdge>| {
+                    for span_edge in edges {
+                        if let Some((current_style, start)) = *current {
+                            grow(extents, style_span_box(current_style), start, x);
+                            *current = Some((current_style, x));
+                        }
+                        if let Some(index) = grow(extents, span_edge.span_box, x, x) {
+                            if span_edge.edge == SpanEdge::Start {
+                                extents[index].has_start_edge = true;
+                            } else {
+                                extents[index].has_end_edge = true;
+                            }
+                        }
+                    }
+                };
             // Consecutive clusters of the same style are added in one go.
             let mut current: Option<(u16, f32)> = None;
             for cluster in run.visual_clusters() {
@@ -262,12 +297,54 @@ impl<'a, B: Brush> Line<'a, B> {
                     }
                     None => current = Some((style_index, x)),
                 }
+                let chars = cluster.grapheme.char_range();
+                if has_within {
+                    add_within(
+                        &mut grow,
+                        &mut extents,
+                        &mut current,
+                        x,
+                        &mut within(chars.clone(), true),
+                    );
+                }
                 x += cluster.advance();
+                if has_within {
+                    add_within(
+                        &mut grow,
+                        &mut extents,
+                        &mut current,
+                        x,
+                        &mut within(chars.clone(), false),
+                    );
+                }
             }
             if let Some((current_style, start)) = current {
                 grow(&mut extents, style_span_box(current_style), start, x);
             }
             add_edges(&mut grow, &mut x, &mut extents, false);
+        }
+
+        // Without any text, the edges of span boxes are on the only line on their own, in text
+        // order in the paragraph's direction.
+        if data.shaped_text.characters().is_empty() && self.index == 0 {
+            let anchors = &data.span_edge_anchors;
+            let mut add = |anchor: &crate::span_box::SpanEdgeAnchor| {
+                let span_box = &data.span_boxes[anchor.span_box as usize];
+                let end = x + span_box.edge_advance(anchor.edge);
+                if let Some(index) = grow(&mut extents, anchor.span_box, x, end) {
+                    if anchor.edge == SpanEdge::Start {
+                        extents[index].has_start_edge = true;
+                    } else {
+                        extents[index].has_end_edge = true;
+                    }
+                }
+                x = end;
+            };
+            if data.base_level.is_rtl() {
+                anchors.iter().rev().for_each(&mut add);
+            } else {
+                anchors.iter().for_each(&mut add);
+            }
         }
 
         // Collapsible whitespace hanging past the end of the line is not part of any fragment

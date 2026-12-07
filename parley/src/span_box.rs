@@ -15,6 +15,12 @@
 //! Only span boxes that need them get edges: those with a non-zero edge, and those without any
 //! content (which have nothing else to position them by). All other span boxes are located through
 //! the styles of the content on a line.
+//!
+//! Text is only shaped apart at the edges of span boxes that had a non-zero edge when the layout
+//! was built ([`LayoutSpanBox::is_split`]), so that a span without edges, like a CSS `<b>`, doesn't
+//! break kerning, ligatures or cursive joining. Only those edges can be resized later. The edges of
+//! a span box without content or edges can be in the middle of a line item (see
+//! [`LineSpanEdge::within`]).
 
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -40,6 +46,10 @@ pub(crate) struct LayoutSpanBox {
     pub(crate) text_range: Range<usize>,
     /// Whether the span box has edges in the layout (see [`SpanEdgeAnchor`]).
     pub(crate) has_edge_items: bool,
+    /// Whether the span box had a non-zero edge when the layout was built. Text is shaped apart at
+    /// its edges, and only then can they be resized (see
+    /// [`Layout::span_edges_mut`](crate::Layout::span_edges_mut)).
+    pub(crate) is_split: bool,
 }
 
 impl LayoutSpanBox {
@@ -102,6 +112,12 @@ pub(crate) struct LineSpanEdge {
     pub(crate) left: bool,
     /// The advance of the edge.
     pub(crate) advance: f32,
+    /// If the edge is not on a side of the item but in the middle of its content, the character it
+    /// is glued to, and whether it is after that character (rather than before it).
+    ///
+    /// This is only the case for the edges of span boxes without content or edges, which have no
+    /// advance.
+    pub(crate) within: Option<(u32, bool)>,
 }
 
 /// Computes the anchors of the edges of the span boxes, sorted by character.
@@ -117,9 +133,6 @@ pub(crate) fn anchor_span_edges(
     anchors: &mut Vec<SpanEdgeAnchor>,
 ) {
     anchors.clear();
-    if char_count == 0 {
-        return;
-    }
     // Whether a start edge of a span box with content was seen at the current position, which
     // then stays with the content following it.
     let mut pending_start: Option<usize> = None;
@@ -142,7 +155,10 @@ pub(crate) fn anchor_span_edges(
             SpanEdge::End if !is_empty => true,
             _ => pending_start.is_none(),
         };
-        let (char, after) = if after && char == 0 {
+        let (char, after) = if char_count == 0 {
+            // There is no text for the edges to be glued to; they are laid out on their own.
+            (0, false)
+        } else if after && char == 0 {
             (0, false)
         } else if !after && char >= char_count {
             (char_count - 1, true)
@@ -188,15 +204,17 @@ pub(crate) fn edge_advance_in(
 /// [`StyleRunBuilder`](crate::StyleRunBuilder)), the positions of their edges, and the closest
 /// enclosing span box of each style.
 ///
-/// Every style other than the root that has a non-zero edge generates a span box, nested in the
-/// span box of its closest ancestor style that generates one. A span box covers the runs of its
+/// Every style other than the root that has a non-zero edge or is in `span_styles` (sorted)
+/// generates a span box, nested in the span box of its closest ancestor style that generates one. A span box covers the runs of its
 /// style and of the styles nested in it; a span without content is given by an empty run. A span
 /// box without any runs is not in the text, and is dropped.
 ///
-/// The positions of the edges are added to `shaping_splits`, as text is not shaped across them.
+/// The positions of the non-zero edges are added to `shaping_splits`, as text is not shaped across
+/// them.
 pub(crate) fn span_boxes_from_style_runs<B: Brush>(
     style_table: &[ResolvedStyle<B>],
     style_runs: &[StyleRun],
+    span_styles: &[u16],
     span_boxes: &mut Vec<LayoutSpanBox>,
     span_boundaries: &mut Vec<SpanBoundary>,
     style_span_boxes: &mut Vec<u32>,
@@ -206,7 +224,7 @@ pub(crate) fn span_boxes_from_style_runs<B: Brush>(
     span_boundaries.clear();
     style_span_boxes.clear();
     let has_edges = |style: &ResolvedStyle<B>| style.inline_start != 0. || style.inline_end != 0.;
-    if !style_table.iter().skip(1).any(has_edges) {
+    if span_styles.is_empty() && !style_table.iter().skip(1).any(has_edges) {
         return;
     }
 
@@ -217,7 +235,9 @@ pub(crate) fn span_boxes_from_style_runs<B: Brush>(
     let mut ranges: Vec<Option<Range<usize>>> = Vec::new();
     for (index, style) in style_table.iter().enumerate().skip(1) {
         let parent = style_span_boxes[usize::from(style.parent).min(index - 1)];
-        style_span_boxes[index] = if has_edges(style) {
+        let is_split = has_edges(style);
+        style_span_boxes[index] = if is_split || span_styles.binary_search(&(index as u16)).is_ok()
+        {
             let span_box = span_boxes.len() as u32;
             span_boxes.push(LayoutSpanBox {
                 style_index: index as u16,
@@ -226,6 +246,7 @@ pub(crate) fn span_boxes_from_style_runs<B: Brush>(
                 inline_end: style.inline_end,
                 text_range: 0..0,
                 has_edge_items: true,
+                is_split,
             });
             ranges.push(None);
             span_box
@@ -253,10 +274,13 @@ pub(crate) fn span_boxes_from_style_runs<B: Brush>(
             span_box.has_edge_items = false;
             continue;
         };
+        // A span box with content and without edges is located through the styles of its
+        // content.
+        span_box.has_edge_items = range.is_empty() || span_box.is_split;
         span_box.text_range = range;
     }
     for index in 0..span_boxes.len() {
-        if !span_boxes[index].has_edge_items {
+        if ranges[index].is_none() {
             continue;
         }
         // A span box whose parent has no runs can't be inside of it either.
@@ -281,20 +305,30 @@ pub(crate) fn span_boxes_from_style_runs<B: Brush>(
         out: &mut Vec<SpanBoundary>,
     ) {
         for &child in &children[node] {
-            let range = &span_boxes[child as usize].text_range;
-            out.push(SpanBoundary {
-                index: range.start,
-                span_box: child,
-                edge: SpanEdge::Start,
-            });
+            let span_box = &span_boxes[child as usize];
+            let range = &span_box.text_range;
+            if span_box.has_edge_items {
+                out.push(SpanBoundary {
+                    index: range.start,
+                    span_box: child,
+                    edge: SpanEdge::Start,
+                });
+            }
             visit(child as usize, children, span_boxes, out);
-            out.push(SpanBoundary {
-                index: range.end,
-                span_box: child,
-                edge: SpanEdge::End,
-            });
+            if span_box.has_edge_items {
+                out.push(SpanBoundary {
+                    index: range.end,
+                    span_box: child,
+                    edge: SpanEdge::End,
+                });
+            }
         }
     }
     visit(span_boxes.len(), &children, span_boxes, span_boundaries);
-    shaping_splits.extend(span_boundaries.iter().map(|boundary| boundary.index));
+    shaping_splits.extend(
+        span_boundaries
+            .iter()
+            .filter(|boundary| span_boxes[boundary.span_box as usize].is_split)
+            .map(|boundary| boundary.index),
+    );
 }

@@ -376,8 +376,47 @@ fn empty_span_with_edges() {
     assert_close(fragments[0].advance, 12.);
     assert!(fragments[0].has_start_edge && fragments[0].has_end_edge);
 
-    // Note: on its own, without any text in the layout, an empty span has nothing to glue its
-    // edges to, and they are not laid out.
+    // On its own.
+    let layout = build(&mut env, None, |builder| {
+        builder.push_style_span(span(8., 4.));
+        builder.pop_style_span();
+    });
+    assert_eq!(layout.len(), 1);
+    assert_close(layout.full_width(), 12.);
+    assert!(layout.height() > 0.);
+    let line_fragments: Vec<_> = layout.lines().next().unwrap().span_fragments().collect();
+    assert_eq!(line_fragments.len(), 1);
+    assert_close(line_fragments[0].x, 0.);
+    assert_close(line_fragments[0].advance, 12.);
+    assert!(line_fragments[0].has_start_edge && line_fragments[0].has_end_edge);
+    assert_close(layout.calculate_content_widths().min, 12.);
+    assert_close(layout.calculate_content_widths().max, 12.);
+}
+
+/// Without any text, empty spans are laid out in the paragraph's direction, with their nesting.
+#[test]
+fn empty_spans_without_text() {
+    let mut env = TestEnv::new(test_name!(), None);
+    for direction in [BaseDirection::Ltr, BaseDirection::Rtl] {
+        let layout = build(&mut env, None, |builder| {
+            builder.set_base_direction(direction);
+            builder.push_style_span(span(2., 3.));
+            builder.push_style_span(span(5., 7.));
+            builder.pop_style_span();
+            builder.pop_style_span();
+        });
+        assert_eq!(layout.len(), 1);
+        assert_close(layout.full_width(), 17.);
+        let fragments = &fragments(&layout)[0];
+        assert_eq!(fragments.len(), 2);
+        let (outer, inner) = (fragments[0], fragments[1]);
+        assert_close(outer.advance, 17.);
+        assert_close(inner.advance, 12.);
+        // The start edge of the outer span is on the side the paragraph starts from.
+        let rtl = direction == BaseDirection::Rtl;
+        assert_eq!(outer.is_rtl, rtl);
+        assert_close(inner.x, if rtl { 3. } else { 2. });
+    }
 }
 
 /// An empty span stays on the same line as the content preceding it, rather than moving to the
@@ -1016,4 +1055,288 @@ fn style_run_builder_span_edges_mut() {
     assert!(fragments[0].has_start_edge && fragments[0].has_end_edge);
     assert_close(fragments[1].advance, 1. + b + 6.);
     assert_close(layout.full_width(), fragments[1].x + fragments[1].advance);
+}
+
+/// Builds the same content as [`build_style_runs`], with spans pushed with
+/// [`parley::StyleRunBuilder::push_span_style`], so that they all have span boxes.
+fn build_span_style_runs(
+    env: &mut TestEnv,
+    max_advance: Option<f32>,
+    base_direction: BaseDirection,
+    spans: &[(f32, f32, u16)],
+    runs: &[(&str, u16)],
+) -> Layout<ColorBrush> {
+    let mut builder = env.style_run_builder();
+    builder.set_base_direction(base_direction);
+    for &(inline_start, inline_end, parent) in spans {
+        builder.push_span_style(span(inline_start, inline_end), Some(parent));
+    }
+    let mut text = String::new();
+    for &(run, style) in runs {
+        let start = text.len();
+        text.push_str(run);
+        builder.push_style_run(style, start..text.len());
+        if run == "\u{FFFC}" {
+            builder.push_inline_box(InlineBox {
+                id: 0,
+                index: start,
+                width: 20.,
+                height: 10.,
+                baseline: None,
+                vertical_align: VerticalAlign::BASELINE,
+            });
+        }
+    }
+    let mut layout = builder.build(&text);
+    layout.set_alignment(Alignment::Start, AlignmentOptions::default());
+    layout.break_all_lines(max_advance);
+    layout
+}
+
+/// The same content as [`build_span_style_runs`], pushed to a `TreeBuilder`. A run's style must
+/// be the innermost span that is open, or one of its ancestors.
+fn build_tree_from_runs(
+    env: &mut TestEnv,
+    max_advance: Option<f32>,
+    base_direction: BaseDirection,
+    spans: &[(f32, f32, u16)],
+    runs: &[(&str, u16)],
+) -> Layout<ColorBrush> {
+    build(env, max_advance, |builder| {
+        builder.set_base_direction(base_direction);
+        // The styles of the open spans, innermost last.
+        let mut open: Vec<u16> = vec![0];
+        for &(run, style) in runs {
+            // Close the spans that don't enclose the run's style.
+            while *open.last().unwrap() != style
+                && !is_ancestor(spans, *open.last().unwrap(), style)
+            {
+                builder.pop_style_span();
+                open.pop();
+            }
+            let mut path = vec![];
+            let mut ancestor = style;
+            while ancestor != *open.last().unwrap() {
+                path.push(ancestor);
+                ancestor = spans[usize::from(ancestor) - 1].2;
+            }
+            for &style in path.iter().rev() {
+                let (inline_start, inline_end, _) = spans[usize::from(style) - 1];
+                builder.push_style_span(span(inline_start, inline_end));
+                open.push(style);
+            }
+            if run == "\u{FFFC}" {
+                builder.push_inline_box(InlineBox {
+                    id: 0,
+                    index: 0,
+                    width: 20.,
+                    height: 10.,
+                    baseline: None,
+                    vertical_align: VerticalAlign::BASELINE,
+                });
+            } else {
+                builder.push_text(run);
+            }
+        }
+    })
+}
+
+/// Whether span style `ancestor` is `style` or encloses it.
+fn is_ancestor(spans: &[(f32, f32, u16)], ancestor: u16, mut style: u16) -> bool {
+    loop {
+        if style == ancestor {
+            return true;
+        }
+        if style == 0 {
+            return false;
+        }
+        style = spans[usize::from(style) - 1].2;
+    }
+}
+
+/// Spans pushed with `StyleRunBuilder::push_span_style` have span boxes even without edges, which
+/// cover their text, nested spans and inline boxes on each line, as with a `TreeBuilder`.
+#[test]
+fn style_run_builder_span_styles_without_edges() {
+    let mut env = TestEnv::new(test_name!(), None);
+    let aaa = width_of(&mut env, "aaa");
+
+    // (max advance, base direction, spans, runs)
+    type Case<'a> = (
+        Option<f32>,
+        BaseDirection,
+        &'a [(f32, f32, u16)],
+        &'a [(&'a str, u16)],
+    );
+    let cases: &[Case<'_>] = &[
+        // A plain span.
+        (
+            None,
+            BaseDirection::Ltr,
+            &[(0., 0., 0)],
+            &[("a ", 0), ("xx", 1), (" c", 0)],
+        ),
+        // Nested spans, with an inline box, wrapped over several lines.
+        (
+            Some(aaa + 12.),
+            BaseDirection::Ltr,
+            &[(0., 0., 0), (0., 0., 1)],
+            &[
+                ("a ", 0),
+                ("aaa ", 1),
+                ("aaa \u{FFFC} aaa", 2),
+                (" aaa", 1),
+                (" c", 0),
+            ],
+        ),
+        // A span with edges nested in one without, and the other way around.
+        (
+            None,
+            BaseDirection::Ltr,
+            &[(0., 0., 0), (3., 5., 1), (2., 2., 0), (0., 0., 3)],
+            &[("a", 1), ("b", 2), ("c", 1), (" ", 0), ("d", 3), ("e", 4)],
+        ),
+        // A span split up by bidi reordering, in both directions.
+        (
+            None,
+            BaseDirection::Ltr,
+            &[(0., 0., 0)],
+            &[("a دد", 0), ("رر bb", 1)],
+        ),
+        (
+            None,
+            BaseDirection::Rtl,
+            &[(0., 0., 0)],
+            &[("دد ", 0), ("aa رر", 1), (" دد", 0)],
+        ),
+    ];
+    for &(max_advance, direction, spans, runs) in cases {
+        let span_runs = build_span_style_runs(&mut env, max_advance, direction, spans, runs);
+        let tree = build_tree_from_runs(&mut env, max_advance, direction, spans, runs);
+        assert_eq!(span_runs.len(), tree.len(), "{runs:?}");
+        assert_eq!(
+            fragment_geometry(&span_runs),
+            fragment_geometry(&tree),
+            "{runs:?}"
+        );
+        assert_eq!(item_extents(&span_runs), item_extents(&tree), "{runs:?}");
+        // Every span has a fragment on a line it is on.
+        let all: Vec<u16> = fragments(&span_runs)
+            .iter()
+            .flatten()
+            .map(|f| f.style_index)
+            .collect();
+        for style in 1..=spans.len() as u16 {
+            assert!(all.contains(&style), "{style} not in {all:?} for {runs:?}");
+        }
+    }
+
+    // The plain span is located through its text.
+    let layout = build_span_style_runs(
+        &mut env,
+        None,
+        BaseDirection::Ltr,
+        &[(0., 0., 0)],
+        &[("a ", 0), ("xx", 1), (" c", 0)],
+    );
+    let fragments = &fragments(&layout)[0];
+    assert_eq!(fragments.len(), 1);
+    assert_eq!(fragments[0].style_index, 1);
+    assert_close(fragments[0].x, width_of(&mut env, "a "));
+    assert_close(fragments[0].advance, width_of(&mut env, "xx"));
+    assert!(fragments[0].has_start_edge && fragments[0].has_end_edge);
+    // Spans without edges have no edges to resize.
+    let mut layout = layout;
+    assert_eq!(layout.span_edges_mut().count(), 0);
+}
+
+/// Text is not shaped apart at spans without edges (pushed with `push_span_style`), including
+/// spans without content, so that e.g. ligatures can form across them.
+#[test]
+fn span_styles_without_edges_are_not_shaping_boundaries() {
+    let mut env = TestEnv::new(test_name!(), None);
+    let fi = |env: &mut TestEnv, edges: f32, runs: &[(&str, u16)]| {
+        let layout =
+            build_span_style_runs(env, None, BaseDirection::Ltr, &[(edges, edges, 0)], runs);
+        (glyph_count(&layout), fragments(&layout)[0].clone())
+    };
+
+    let (glyphs, line) = fi(&mut env, 0., &[("f", 0), ("i", 1)]);
+    assert_eq!(glyphs, 1, "Roboto has an fi ligature");
+    assert_eq!(line.len(), 1);
+    assert!(line[0].advance > 0.);
+
+    // An empty span inside the ligature: it has a fragment, but no width.
+    let (glyphs, line) = fi(&mut env, 0., &[("f", 0), ("", 1), ("i", 0)]);
+    assert_eq!(glyphs, 1);
+    assert_eq!(line.len(), 1);
+    assert_close(line[0].advance, 0.);
+    assert!(line[0].has_start_edge && line[0].has_end_edge);
+
+    // With edges, the text is shaped apart.
+    let (glyphs, _) = fi(&mut env, 1., &[("f", 0), ("i", 1)]);
+    assert_eq!(glyphs, 2);
+    let (glyphs, _) = fi(&mut env, 1., &[("f", 0), ("", 1), ("i", 0)]);
+    assert_eq!(glyphs, 2);
+
+    // The same holds for the `TreeBuilder`.
+    let layout = build(&mut env, None, |builder| {
+        builder.push_text("f");
+        builder.push_style_span(span(0., 0.));
+        builder.pop_style_span();
+        builder.push_text("i");
+    });
+    assert_eq!(glyph_count(&layout), 1);
+    assert_eq!(fragments(&layout)[0].len(), 1);
+}
+
+/// An empty span without edges in the middle of a run of text is placed where it is in the text.
+#[test]
+fn empty_span_without_edges_within_text() {
+    let mut env = TestEnv::new(test_name!(), None);
+    for direction in [BaseDirection::Ltr, BaseDirection::Rtl] {
+        let (text, before) = match direction {
+            BaseDirection::Rtl => (["دد", "رر"], "دد"),
+            _ => (["ab", "cd"], "ab"),
+        };
+        let layout = build_span_style_runs(
+            &mut env,
+            None,
+            direction,
+            &[(0., 0., 0)],
+            &[(text[0], 0), ("", 1), (text[1], 0)],
+        );
+        let fragments = &fragments(&layout)[0];
+        assert_eq!(fragments.len(), 1);
+        let before = width_of(&mut env, before);
+        let expected = if direction == BaseDirection::Rtl {
+            layout.full_width() - before
+        } else {
+            before
+        };
+        assert!(
+            (fragments[0].x - expected).abs() < 1.,
+            "{direction:?}: {} != {expected}",
+            fragments[0].x
+        );
+    }
+}
+
+/// An empty span with edges in a layout without text, built with a `StyleRunBuilder`.
+#[test]
+fn style_run_builder_empty_span_without_text() {
+    let mut env = TestEnv::new(test_name!(), None);
+    let layout = build_span_style_runs(
+        &mut env,
+        None,
+        BaseDirection::Ltr,
+        &[(8., 4., 0)],
+        &[("", 1)],
+    );
+    assert_eq!(layout.len(), 1);
+    assert_close(layout.full_width(), 12.);
+    assert!(layout.height() > 0.);
+    let fragments = &fragments(&layout)[0];
+    assert_eq!(fragments.len(), 1);
+    assert_close(fragments[0].advance, 12.);
 }

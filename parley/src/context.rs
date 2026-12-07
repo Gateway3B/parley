@@ -39,6 +39,9 @@ pub struct LayoutContext<B: Brush = [u8; 4]> {
     pub(crate) span_boundaries: Vec<SpanBoundary>,
     /// The closest enclosing span box of each style in the style table.
     pub(crate) style_span_boxes: Vec<u32>,
+    /// The styles pushed with [`StyleRunBuilder::push_span_style`](crate::StyleRunBuilder::push_span_style),
+    /// in order.
+    pub(crate) span_styles: Vec<u16>,
 
     // Reusable text analysis
     pub(crate) analyzer: Analyzer,
@@ -69,6 +72,7 @@ impl<B: Brush> LayoutContext<B> {
             span_boxes: vec![],
             span_boundaries: vec![],
             style_span_boxes: vec![],
+            span_styles: vec![],
             inline_objects: vec![],
             analyzer: Analyzer::new(),
             analysis: Analysis::new(),
@@ -209,6 +213,7 @@ impl<B: Brush> LayoutContext<B> {
         self.span_boxes.clear();
         self.span_boundaries.clear();
         self.style_span_boxes.clear();
+        self.span_styles.clear();
     }
 }
 

@@ -256,13 +256,14 @@ impl<B: Brush> Layout<B> {
     /// CSS padding given as a percentage of the available width. Changes take effect the next
     /// time lines are broken.
     ///
-    /// Only span boxes that were built with a non-zero edge, or that have no content, are
-    /// included: other spans have no edges to resize.
+    /// Only span boxes that were built with a non-zero edge are included: text is not shaped
+    /// across those edges, so they can be resized. To resize an edge that may be zero, build the
+    /// layout with a placeholder non-zero edge.
     pub fn span_edges_mut(&mut self) -> impl Iterator<Item = SpanEdgesMut<'_>> + '_ {
         self.data
             .span_boxes
             .iter_mut()
-            .filter(|span_box| span_box.has_edge_items)
+            .filter(|span_box| span_box.is_split && span_box.has_edge_items)
             .map(|span_box| SpanEdgesMut {
                 style_index: span_box.style_index,
                 inline_start: &mut span_box.inline_start,

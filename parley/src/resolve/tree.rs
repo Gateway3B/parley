@@ -442,8 +442,8 @@ impl<B: Brush> TreeStyleBuilder<B> {
     /// Computes the [span boxes](crate::span_box), the positions of the edges of those that have
     /// edges in the layout, and the closest enclosing span box of each style in the style table.
     ///
-    /// The positions of the edges are added to `shaping_splits`, as text is not shaped across
-    /// them.
+    /// The positions of the non-zero edges are added to `shaping_splits`, as text is not shaped
+    /// across them.
     ///
     /// Must be called after [`Self::finish`].
     pub(crate) fn finish_span_boxes(
@@ -467,6 +467,7 @@ impl<B: Brush> TreeStyleBuilder<B> {
                 has_edge_items: span_box.text_range.is_empty()
                     || inline_start != 0.
                     || inline_end != 0.,
+                is_split: inline_start != 0. || inline_end != 0.,
             }
         }));
 
@@ -476,9 +477,14 @@ impl<B: Brush> TreeStyleBuilder<B> {
                 .iter()
                 .filter(|boundary| span_boxes[boundary.span_box as usize].has_edge_items),
         );
-        // The edges are placed on the sides of the line items containing the characters they are
-        // glued to, so those characters must be at the edges of shaped runs.
-        shaping_splits.extend(span_boundaries.iter().map(|boundary| boundary.index));
+        // Non-zero edges are placed on the sides of the line items containing the characters they
+        // are glued to, so those characters must be at the edges of shaped runs.
+        shaping_splits.extend(
+            span_boundaries
+                .iter()
+                .filter(|boundary| span_boxes[boundary.span_box as usize].is_split)
+                .map(|boundary| boundary.index),
+        );
 
         // Nodes are in pre-order, so the span box of a node's parent is known before the node's.
         style_span_boxes.clear();

@@ -584,6 +584,13 @@ impl ContentWidthsMeasurer {
             }
         }
 
+        // Without any text, the edges of span boxes are on the only line on their own.
+        if layout_data.shaped_text.characters().is_empty() {
+            let advance = layout_data.span_edge_advance(0..1);
+            self.running_min_width += advance;
+            self.running_max_width += advance;
+        }
+
         // The end of a layout is considered to be a forced line break as per CSS Text 4 § 5, so
         // whitespace can hang conditionally. We consider an empty layout to still have at least one
         // line (that way it gets, e.g., indentation).
