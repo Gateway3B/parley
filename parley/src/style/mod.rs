@@ -368,7 +368,8 @@ pub struct TextStyle<'family, 'settings, B: Brush> {
     /// - The edge is placed on the side the paragraph's base direction starts from.
     ///
     /// This is a property of the span itself and is not inherited by nested spans. It is only
-    /// supported by [`TreeBuilder`](crate::TreeBuilder), and is ignored on the root style. The
+    /// supported by [`TreeBuilder`](crate::TreeBuilder) and
+    /// [`StyleRunBuilder`](crate::StyleRunBuilder), and is ignored on the root style. The
     /// resulting geometry is reported by [`Line::span_fragments`](crate::Line::span_fragments).
     pub inline_start: f32,
     /// Extra inline-axis space after the content of the span.

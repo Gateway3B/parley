@@ -12,7 +12,7 @@ use fontique::{Blob, Collection, CollectionOptions, SourceCache};
 use parley::{
     Alignment, AlignmentOptions, BoundingBox, FontContext, FontFamily, FontFamilyName, Layout,
     LayoutContext, LineHeight, PlainEditor, PlainEditorDriver, PositionedLayoutItem, RangedBuilder,
-    StyleProperty, TextStyle, TreeBuilder,
+    StyleProperty, StyleRunBuilder, TextStyle, TreeBuilder,
 };
 use peniko::{Color, kurbo::Size};
 use vello_cpu::Pixmap;
@@ -191,6 +191,23 @@ impl TestEnv {
         for style in default_style {
             builder.push_default(style);
         }
+        builder
+    }
+
+    /// A [`StyleRunBuilder`] whose root style (index 0) is the default style of the tests.
+    pub(crate) fn style_run_builder(&mut self) -> StyleRunBuilder<'_, ColorBrush> {
+        let root = TextStyle {
+            brush: ColorBrush {
+                color: self.text_color,
+            },
+            font_family: FontFamily::List(FONT_FAMILY_LIST.into()),
+            line_height: LineHeight::FontSizeRelative(1.0),
+            ..TextStyle::default()
+        };
+        let mut builder = self
+            .layout_cx
+            .style_run_builder(&mut self.font_cx, 1.0, true);
+        builder.push_style(root, None);
         builder
     }
 

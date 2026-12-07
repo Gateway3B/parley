@@ -19,6 +19,9 @@
 use alloc::vec::Vec;
 use core::ops::Range;
 
+use crate::resolve::{ResolvedStyle, StyleRun};
+use crate::style::Brush;
+
 /// Sentinel for "no span box".
 pub(crate) const NO_SPAN_BOX: u32 = u32::MAX;
 
@@ -179,4 +182,119 @@ pub(crate) fn edge_advance_in(
         .iter()
         .map(|anchor| span_boxes[anchor.span_box as usize].edge_advance(anchor.edge))
         .sum()
+}
+
+/// Computes the [span boxes](self) of a layout built from a style table and style runs (see
+/// [`StyleRunBuilder`](crate::StyleRunBuilder)), the positions of their edges, and the closest
+/// enclosing span box of each style.
+///
+/// Every style other than the root that has a non-zero edge generates a span box, nested in the
+/// span box of its closest ancestor style that generates one. A span box covers the runs of its
+/// style and of the styles nested in it; a span without content is given by an empty run. A span
+/// box without any runs is not in the text, and is dropped.
+///
+/// The positions of the edges are added to `shaping_splits`, as text is not shaped across them.
+pub(crate) fn span_boxes_from_style_runs<B: Brush>(
+    style_table: &[ResolvedStyle<B>],
+    style_runs: &[StyleRun],
+    span_boxes: &mut Vec<LayoutSpanBox>,
+    span_boundaries: &mut Vec<SpanBoundary>,
+    style_span_boxes: &mut Vec<u32>,
+    shaping_splits: &mut Vec<usize>,
+) {
+    span_boxes.clear();
+    span_boundaries.clear();
+    style_span_boxes.clear();
+    let has_edges = |style: &ResolvedStyle<B>| style.inline_start != 0. || style.inline_end != 0.;
+    if !style_table.iter().skip(1).any(has_edges) {
+        return;
+    }
+
+    // A style's parent always has a lower index than the style itself, so the span box of a
+    // style's parent is known before the style's.
+    style_span_boxes.resize(style_table.len(), NO_SPAN_BOX);
+    // The text ranges of the span boxes, if they have any runs.
+    let mut ranges: Vec<Option<Range<usize>>> = Vec::new();
+    for (index, style) in style_table.iter().enumerate().skip(1) {
+        let parent = style_span_boxes[usize::from(style.parent).min(index - 1)];
+        style_span_boxes[index] = if has_edges(style) {
+            let span_box = span_boxes.len() as u32;
+            span_boxes.push(LayoutSpanBox {
+                style_index: index as u16,
+                parent,
+                inline_start: style.inline_start,
+                inline_end: style.inline_end,
+                text_range: 0..0,
+                has_edge_items: true,
+            });
+            ranges.push(None);
+            span_box
+        } else {
+            parent
+        };
+    }
+    for run in style_runs {
+        let mut span_box = style_span_boxes[usize::from(run.style_index)];
+        while span_box != NO_SPAN_BOX {
+            let range = &mut ranges[span_box as usize];
+            *range = Some(match range.take() {
+                Some(range) => range.start.min(run.range.start)..range.end.max(run.range.end),
+                None => run.range.start..run.range.end,
+            });
+            span_box = span_boxes[span_box as usize].parent;
+        }
+    }
+
+    // The boundaries in text order: walking the tree of span boxes depth first, with the children
+    // of each span box ordered by their position.
+    let mut children: Vec<Vec<u32>> = alloc::vec![Vec::new(); span_boxes.len() + 1];
+    for (index, span_box) in span_boxes.iter_mut().enumerate() {
+        let Some(range) = ranges[index].clone() else {
+            span_box.has_edge_items = false;
+            continue;
+        };
+        span_box.text_range = range;
+    }
+    for index in 0..span_boxes.len() {
+        if !span_boxes[index].has_edge_items {
+            continue;
+        }
+        // A span box whose parent has no runs can't be inside of it either.
+        let parent = span_boxes[index].parent;
+        let slot = if parent == NO_SPAN_BOX {
+            span_boxes.len()
+        } else {
+            parent as usize
+        };
+        children[slot].push(index as u32);
+    }
+    for siblings in &mut children {
+        siblings.sort_by_key(|&index| {
+            let range = &span_boxes[index as usize].text_range;
+            (range.start, range.end, index)
+        });
+    }
+    fn visit(
+        node: usize,
+        children: &[Vec<u32>],
+        span_boxes: &[LayoutSpanBox],
+        out: &mut Vec<SpanBoundary>,
+    ) {
+        for &child in &children[node] {
+            let range = &span_boxes[child as usize].text_range;
+            out.push(SpanBoundary {
+                index: range.start,
+                span_box: child,
+                edge: SpanEdge::Start,
+            });
+            visit(child as usize, children, span_boxes, out);
+            out.push(SpanBoundary {
+                index: range.end,
+                span_box: child,
+                edge: SpanEdge::End,
+            });
+        }
+    }
+    visit(span_boxes.len(), &children, span_boxes, span_boundaries);
+    shaping_splits.extend(span_boundaries.iter().map(|boundary| boundary.index));
 }

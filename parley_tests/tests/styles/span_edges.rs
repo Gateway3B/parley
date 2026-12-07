@@ -884,3 +884,136 @@ fn interleaved_spans_split_by_reordering() {
         }
     }
 }
+
+/// Builds a layout with a [`parley::StyleRunBuilder`]: `runs` are `(text, style)` pairs, where
+/// the style is an index into `spans` plus one (or `0` for the root style), and `spans` are the
+/// edges and the parent (as such a style index) of each span.
+fn build_style_runs(
+    env: &mut TestEnv,
+    max_advance: Option<f32>,
+    spans: &[(f32, f32, u16)],
+    runs: &[(&str, u16)],
+) -> Layout<ColorBrush> {
+    let mut builder = env.style_run_builder();
+    for &(inline_start, inline_end, parent) in spans {
+        builder.push_style(span(inline_start, inline_end), Some(parent));
+    }
+    let mut text = String::new();
+    for &(run, style) in runs {
+        let start = text.len();
+        text.push_str(run);
+        builder.push_style_run(style, start..text.len());
+    }
+    let mut layout = builder.build(&text);
+    layout.set_alignment(Alignment::Start, AlignmentOptions::default());
+    layout.break_all_lines(max_advance);
+    layout
+}
+
+/// The `(x, advance, has_start_edge, has_end_edge, is_rtl)` of a fragment.
+type FragmentGeometry = (f32, f32, bool, bool, bool);
+
+/// The fragments of each line, without their style indices.
+fn fragment_geometry(layout: &Layout<ColorBrush>) -> Vec<Vec<FragmentGeometry>> {
+    fragments(layout)
+        .iter()
+        .map(|line| {
+            line.iter()
+                .map(|f| (f.x, f.advance, f.has_start_edge, f.has_end_edge, f.is_rtl))
+                .collect()
+        })
+        .collect()
+}
+
+/// Spans pushed as styles of a `StyleRunBuilder` (a style with non-zero edges, nested in its
+/// parent style) get the same edges and fragments as spans pushed to a `TreeBuilder`.
+#[test]
+fn style_run_builder_span_edges() {
+    let mut env = TestEnv::new(test_name!(), None);
+    let aaa = width_of(&mut env, "aaa");
+
+    // A span with edges, a nested span, and wrapping.
+    let tree = build(&mut env, Some(aaa + 12.), |builder| {
+        builder.push_text("a ");
+        builder.push_style_span(span(2., 3.));
+        builder.push_text("aaa ");
+        builder.push_style_span(span(5., 7.));
+        builder.push_text("aaa aaa");
+        builder.pop_style_span();
+        builder.pop_style_span();
+        builder.push_text(" c");
+    });
+    let runs = build_style_runs(
+        &mut env,
+        Some(aaa + 12.),
+        &[(2., 3., 0), (5., 7., 1)],
+        &[("a ", 0), ("aaa ", 1), ("aaa aaa", 2), (" c", 0)],
+    );
+    assert_eq!(runs.len(), tree.len());
+    assert_eq!(fragment_geometry(&runs), fragment_geometry(&tree));
+    assert_eq!(item_extents(&runs), item_extents(&tree));
+    let (runs_widths, tree_widths) = (
+        runs.calculate_content_widths(),
+        tree.calculate_content_widths(),
+    );
+    assert_close(runs_widths.min, tree_widths.min);
+    assert_close(runs_widths.max, tree_widths.max);
+    // The fragments are identified by the styles of the spans, the outer span first.
+    let style_indices: Vec<Vec<u16>> = fragments(&runs)
+        .iter()
+        .map(|line| line.iter().map(|f| f.style_index).collect())
+        .collect();
+    assert!(style_indices.contains(&vec![1, 2]), "{style_indices:?}");
+
+    // A span without content, given by an empty run, in right-to-left text.
+    let tree = build(&mut env, None, |builder| {
+        builder.set_base_direction(BaseDirection::Rtl);
+        builder.push_text("دد ");
+        builder.push_style_span(span(8., 4.));
+        builder.pop_style_span();
+        builder.push_text("رر");
+    });
+    let mut builder = env.style_run_builder();
+    builder.set_base_direction(BaseDirection::Rtl);
+    builder.push_style(span(8., 4.), None);
+    builder.push_style_run(0, 0.."دد ".len());
+    builder.push_style_run(1, "دد ".len().."دد ".len());
+    builder.push_style_run(0, "دد ".len().."دد رر".len());
+    let mut runs = builder.build("دد رر");
+    runs.break_all_lines(None);
+    assert!(runs.is_rtl());
+    assert_eq!(fragment_geometry(&runs), fragment_geometry(&tree));
+    assert_eq!(item_extents(&runs), item_extents(&tree));
+}
+
+/// The edges of spans pushed to a `StyleRunBuilder` can be resized after building.
+#[test]
+fn style_run_builder_span_edges_mut() {
+    let mut env = TestEnv::new(test_name!(), None);
+    let (a, b) = (width_of(&mut env, "a"), width_of(&mut env, "b"));
+
+    // The second style has no edges, so it doesn't generate a span box.
+    let mut layout = build_style_runs(
+        &mut env,
+        None,
+        &[(1., 1., 0), (0., 0., 0), (1., 1., 0)],
+        &[("a", 1), ("-", 2), ("b", 3)],
+    );
+    let mut edges: Vec<_> = layout.span_edges_mut().collect();
+    assert_eq!(edges.len(), 2);
+    assert_eq!(edges[0].style_index, 1);
+    assert_eq!(edges[1].style_index, 3);
+    *edges[0].inline_start = 10.;
+    *edges[0].inline_end = 0.;
+    *edges[1].inline_end = 6.;
+    drop(edges);
+    layout.break_all_lines(None);
+
+    let fragments = &fragments(&layout)[0];
+    assert_eq!(fragments.len(), 2);
+    assert_close(fragments[0].x, 0.);
+    assert_close(fragments[0].advance, 10. + a);
+    assert!(fragments[0].has_start_edge && fragments[0].has_end_edge);
+    assert_close(fragments[1].advance, 1. + b + 6.);
+    assert_close(layout.full_width(), fragments[1].x + fragments[1].advance);
+}

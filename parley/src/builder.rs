@@ -153,6 +153,12 @@ impl<'b, B: Brush> RangedBuilder<'b, B> {
 /// Builder for constructing a text layout from a style table and
 /// indexed style runs.
 ///
+/// A pushed style with a non-zero [`TextStyle::inline_start`] or [`TextStyle::inline_end`]
+/// generates a span box (see [`Line::span_fragments`](crate::Line::span_fragments)) that covers
+/// the runs of that style and of the styles nested in it (through the `parent` of
+/// [`Self::push_style`]). Each such span therefore needs a style of its own. To place a span
+/// without content, push an empty run with its style.
+///
 /// This builder does not collapse whitespace. For whitespace collapsing, use the [`TreeBuilder`]
 #[must_use]
 pub struct StyleRunBuilder<'a, B: Brush> {
@@ -396,6 +402,14 @@ impl<'b, B: Brush> StyleRunBuilder<'b, B> {
                 range: (0..0).into(),
             });
         }
+        crate::span_box::span_boxes_from_style_runs(
+            &self.lcx.style_table,
+            &self.lcx.style_runs,
+            &mut self.lcx.span_boxes,
+            &mut self.lcx.span_boundaries,
+            &mut self.lcx.style_span_boxes,
+            &mut self.lcx.shaping_splits,
+        );
         build_into_layout(layout, text, self.lcx, self.fcx, self.options);
     }
 
