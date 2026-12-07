@@ -456,7 +456,7 @@ impl Inner {
                 self.fallback_cache.set(script, lang_key, families);
             } else if let Some(system) = self.system.as_ref() {
                 let family = system.fonts.lock().unwrap().fallback(selector);
-                self.data.fallbacks.set(selector, family.into_iter());
+                self.data.fallbacks.set(selector, family.iter().copied());
                 self.fallback_cache.set(script, lang_key, family.as_slice());
             }
             #[cfg(not(feature = "system"))]

@@ -18,6 +18,7 @@ use super::{
     FallbackKey, FamilyId, FamilyInfo, FamilyNameMap, GenericFamily, GenericFamilyMap, Language,
     Script, scan,
 };
+use crate::SourceKind;
 
 // TODO: Use actual generic families here, where available, when fonts.xml is properly parsed.
 //       system-ui should map to `variant="compact"` in some scripts during fallback resolution.
@@ -44,6 +45,32 @@ pub(crate) struct SystemFonts {
     family_map: HashMap<FamilyId, FamilyInfo>,
     locale_fallback: Box<[(Language, FamilyId)]>,
     script_fallback: Box<[(Script, FamilyId)]>,
+    /// Families that `fonts.xml` lists for any text, in its order: those with neither a name
+    /// nor a language (symbols, for one), and the symbol fallbacks (`und-Zsym`). Android tries
+    /// every fallback family in order for a character the others lack; segments are never of
+    /// the symbol script, so these follow every other fallback.
+    general_fallback: Box<[FamilyId]>,
+}
+
+/// The family of the font a `fonts.xml` `<font>` element names: by its `postScriptName`, or
+/// failing that (Android 11 and earlier name only the file) by its file name and index.
+fn font_family(
+    font: &Node<'_, '_>,
+    postscript_names: &HashMap<String, FamilyId>,
+    file_families: &HashMap<(String, u32), FamilyId>,
+) -> Option<FamilyId> {
+    if let Some(family) = font
+        .attribute("postScriptName")
+        .and_then(|name| postscript_names.get(name))
+    {
+        return Some(*family);
+    }
+    let file = font.text()?.trim();
+    let index = font
+        .attribute("index")
+        .and_then(|index| index.parse().ok())
+        .unwrap_or(0);
+    file_families.get(&(file.to_string(), index)).copied()
 }
 
 impl SystemFonts {
@@ -67,8 +94,23 @@ impl SystemFonts {
             );
         }
 
+        // Families by the file name and index of their fonts.
+        let mut file_families: HashMap<(String, u32), FamilyId> = HashMap::new();
+        for (id, family) in &family_map {
+            for font in family.fonts() {
+                if let SourceKind::Path(path) = font.source().kind()
+                    && let Some(name) = path.file_name().and_then(|name| name.to_str())
+                {
+                    file_families
+                        .entry((name.to_string(), font.index()))
+                        .or_insert(*id);
+                }
+            }
+        }
+
         let mut locale_fallback = vec![];
         let mut script_fallback = vec![];
+        let mut general_fallback: Vec<FamilyId> = vec![];
 
         // Try to get generic info from fonts.xml
         if let Ok(s) = std::fs::read_to_string(Path::new(&android_root).join("etc/fonts.xml"))
@@ -116,18 +158,19 @@ impl SystemFonts {
                                         .partition(|c| c.attribute("fallbackFor").is_some());
                                 {
                                     // general fallback families
-                                    let (ps_named, _ps_unnamed): (
-                                        Vec<Node<'_, '_>>,
-                                        Vec<Node<'_, '_>>,
-                                    ) = hasnt_for
+                                    if let Some(family) = hasnt_for
                                         .iter()
-                                        .partition(|c| c.attribute("postScriptName").is_some());
-
-                                    if let Some(family) = ps_named.iter().find_map(|x| {
-                                        postscript_names.get(x.attribute("postScriptName").unwrap())
-                                    }) {
+                                        .filter(|font| font.tag_name().name() == "font")
+                                        .find_map(|font| {
+                                            font_family(font, &postscript_names, &file_families)
+                                        })
+                                        .as_ref()
+                                    {
                                         for lang in langs {
                                             if let Some(scr) = lang.strip_prefix("und-") {
+                                                if scr == "Zsym" {
+                                                    general_fallback.push(*family);
+                                                }
                                                 // Undefined lang for script-only fallbacks
                                                 script_fallback.push((
                                                     scr.parse().unwrap_or(Script::UNKNOWN),
@@ -156,9 +199,6 @@ impl SystemFonts {
                                             }
                                         }
                                     }
-
-                                    // TODO: handle mapping to family names from file names
-                                    //       when postScriptName is unavailable.
                                 }
 
                                 // family-specific fallback families, currently unimplemented
@@ -166,6 +206,17 @@ impl SystemFonts {
                                 // the `RangedStyle` `font_stack` from `resolve` where it is
                                 // currently thrown away.
                                 {}
+                            } else if let Some(family) = child
+                                .children()
+                                .filter(|font| {
+                                    font.tag_name().name() == "font"
+                                        && font.attribute("fallbackFor").is_none()
+                                })
+                                .find_map(|font| {
+                                    font_family(&font, &postscript_names, &file_families)
+                                })
+                            {
+                                general_fallback.push(family);
                             }
                             // TODO: interpret variant="compact" without fallbackFor as a
                             //       fallback for system-ui, as falling back to a
@@ -184,6 +235,7 @@ impl SystemFonts {
             family_map,
             locale_fallback: locale_fallback.into(),
             script_fallback: script_fallback.into(),
+            general_fallback: general_fallback.into(),
         }
     }
 
@@ -191,11 +243,13 @@ impl SystemFonts {
         self.family_map.get(&id).cloned()
     }
 
-    pub(crate) fn fallback(&self, key: impl Into<FallbackKey>) -> Option<FamilyId> {
+    /// The families to try, in order, for text the font stack does not cover.
+    pub(crate) fn fallback(&self, key: impl Into<FallbackKey>) -> Vec<FamilyId> {
         let key: FallbackKey = key.into();
         let script = key.script();
 
-        key.locale()
+        let primary = key
+            .locale()
             .and_then(|locale| {
                 self.locale_fallback
                     .iter()
@@ -213,6 +267,13 @@ impl SystemFonts {
                     .get(GenericFamily::SansSerif)
                     .first()
                     .copied()
-            })
+            });
+        let mut families: Vec<FamilyId> = primary.into_iter().collect();
+        for family in self.general_fallback.iter() {
+            if !families.contains(family) {
+                families.push(*family);
+            }
+        }
+        families
     }
 }
