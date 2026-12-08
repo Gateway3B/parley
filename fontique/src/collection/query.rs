@@ -16,16 +16,39 @@ use super::{
     Inner,
 };
 
+/// The families and fonts the last query looked up, kept for the next one: a caller that makes
+/// a query for each paragraph (or each row of a list) asks for the same families over and over,
+/// and would otherwise match and load their fonts again every time.
+///
+/// It is valid for one [generation](Inner::generation) of the collection: any change to the
+/// collection's fonts, generic families or fallbacks drops it.
 #[derive(Clone, Default)]
 pub(super) struct QueryState {
+    generation: Option<u64>,
     families: Vec<CachedFamily>,
     fallback_families: Vec<CachedFamily>,
+    /// The attributes the families' fonts were matched for.
+    attributes: Attributes,
+    /// The key `fallback_families` were looked up for.
+    fallbacks: Option<FallbackKey>,
 }
 
 impl QueryState {
     fn clear(&mut self) {
         self.families.clear();
         self.fallback_families.clear();
+        self.attributes = Attributes::default();
+        self.fallbacks = None;
+    }
+
+    fn clear_fonts(&mut self) {
+        for family in self
+            .families
+            .iter_mut()
+            .chain(self.fallback_families.iter_mut())
+        {
+            family.clear_fonts();
+        }
     }
 }
 
@@ -36,19 +59,32 @@ pub struct Query<'a> {
     collection: &'a mut Inner,
     state: &'a mut QueryState,
     source_cache: &'a mut SourceCache,
-    attributes: Attributes,
-    fallbacks: Option<FallbackKey>,
+    /// Whether [`Self::set_families`] was called: a new query has no families.
+    has_families: bool,
+    /// Whether [`Self::set_fallbacks`] was called: a new query has no fallbacks.
+    has_fallbacks: bool,
 }
 
 impl<'a> Query<'a> {
     pub(super) fn new(collection: &'a mut Collection, source_cache: &'a mut SourceCache) -> Self {
-        collection.query_state.clear();
+        collection.inner.sync_shared();
+        let generation = collection.inner.generation;
+        let state = &mut collection.query_state;
+        if state.generation != Some(generation) {
+            state.clear();
+            state.generation = Some(generation);
+        }
+        // A new query matches the default attributes.
+        if state.attributes != Attributes::default() {
+            state.clear_fonts();
+            state.attributes = Attributes::default();
+        }
         Self {
             collection: &mut collection.inner,
-            state: &mut collection.query_state,
+            state,
             source_cache,
-            attributes: Attributes::default(),
-            fallbacks: None,
+            has_families: false,
+            has_fallbacks: false,
         }
     }
 
@@ -58,44 +94,49 @@ impl<'a> Query<'a> {
         I: IntoIterator,
         I::Item: Into<QueryFamily<'f>>,
     {
-        self.state.families.clear();
+        // Families the last query also asked for, in the same place, keep what was looked up.
+        let mut count = 0;
+        let cached = &mut self.state.families;
+        let mut add = |id: FamilyId| {
+            if cached.get(count).is_none_or(|family| family.id != id) {
+                cached.truncate(count);
+                cached.push(CachedFamily::new(id));
+            }
+            count += 1;
+        };
         for family in families {
             let family = family.into();
             match family {
                 QueryFamily::Named(name) => {
                     if let Some(id) = self.collection.family_id(name) {
-                        self.state.families.push(CachedFamily::new(id));
+                        add(id);
                     }
                 }
-                QueryFamily::Id(id) => {
-                    self.state.families.push(CachedFamily::new(id));
-                }
+                QueryFamily::Id(id) => add(id),
                 QueryFamily::Generic(generic) => {
                     for id in self.collection.generic_families(generic) {
-                        self.state.families.push(CachedFamily::new(id));
+                        add(id);
                     }
                 }
             }
         }
+        cached.truncate(count);
+        self.has_families = true;
     }
 
     /// Sets the primary attributes to match against.
     pub fn set_attributes(&mut self, attributes: Attributes) {
-        if self.attributes != attributes {
-            for family in &mut self.state.families {
-                family.clear_fonts();
-            }
-            for family in &mut self.state.fallback_families {
-                family.clear_fonts();
-            }
-            self.attributes = attributes;
+        if self.state.attributes != attributes {
+            self.state.clear_fonts();
+            self.state.attributes = attributes;
         }
     }
 
     /// Sets the script and locale for fallback fonts.
     pub fn set_fallbacks(&mut self, key: impl Into<FallbackKey>) {
         let key = key.into();
-        if self.fallbacks != Some(key) {
+        self.has_fallbacks = true;
+        if self.state.fallbacks != Some(key) {
             self.state.fallback_families.clear();
             self.state.fallback_families.extend(
                 self.collection
@@ -110,7 +151,7 @@ impl<'a> Query<'a> {
                     .fallback_families(FallbackKey::new(Script::from_bytes(*b"Hani"), None))
                     .map(CachedFamily::new),
             );
-            self.fallbacks = Some(key);
+            self.state.fallbacks = Some(key);
         }
     }
 
@@ -120,12 +161,18 @@ impl<'a> Query<'a> {
     /// Return [`QueryStatus::Stop`] to end iterating over the matching
     /// fonts or [`QueryStatus::Continue`] to continue iterating.
     pub fn matches_with<'q>(&'q mut self, mut f: impl FnMut(&'q QueryFont) -> QueryStatus) {
-        for family in self
-            .state
-            .families
-            .iter_mut()
-            .chain(self.state.fallback_families.iter_mut())
-        {
+        let families = if self.has_families {
+            &mut self.state.families[..]
+        } else {
+            &mut []
+        };
+        let fallback_families = if self.has_fallbacks {
+            &mut self.state.fallback_families[..]
+        } else {
+            &mut []
+        };
+        let attributes = self.state.attributes;
+        for family in families.iter_mut().chain(fallback_families.iter_mut()) {
             match &mut family.family {
                 Entry::Error => continue,
                 Entry::Ok(..) => {}
@@ -141,22 +188,13 @@ impl<'a> Query<'a> {
             let Entry::Ok(family_info) = &family.family else {
                 continue;
             };
-            let bucket = load_bucket(
-                family_info,
-                self.attributes,
-                &mut family.best,
-                self.source_cache,
-            );
+            let bucket = load_bucket(family_info, attributes, &mut family.best, self.source_cache);
             let mut fonts = bucket.iter();
             let mut default = Some(&mut family.default);
-            while let Some(font) = fonts.next().or_else(|| {
-                load_font(
-                    family_info,
-                    self.attributes,
-                    default.take()?,
-                    self.source_cache,
-                )
-            }) {
+            while let Some(font) = fonts
+                .next()
+                .or_else(|| load_font(family_info, attributes, default.take()?, self.source_cache))
+            {
                 if font.family.1 == family_info.default_font_index() {
                     default = None;
                 }
@@ -184,12 +222,6 @@ impl<'a> Query<'a> {
             QueryStatus::Stop
         });
         found
-    }
-}
-
-impl Drop for Query<'_> {
-    fn drop(&mut self) {
-        self.state.clear();
     }
 }
 
@@ -434,5 +466,90 @@ mod tests {
         }
         assert_eq!(selected_unrestricted, [true, false, false, true]);
         assert!(query.first_available_font().unwrap().in_unicode_range('a'));
+    }
+
+    /// A query starts afresh even though the collection keeps what the last one looked up.
+    #[test]
+    fn queries_keep_lookups_but_not_settings() {
+        use crate::{Attributes, CollectionOptions, FontInfoOverride, FontWeight, UnicodeRangeSet};
+        use alloc::sync::Arc;
+
+        const ROBOTO: &[u8] =
+            include_bytes!("../../../parley_dev/assets/fonts/roboto_fonts/Roboto-Regular.ttf");
+        let roboto = || Blob::new(Arc::new(ROBOTO.to_vec()));
+        let register = |collection: &mut Collection, family_name, weight| {
+            let info = FontInfoOverride {
+                family_name: Some(family_name),
+                weight: Some(weight),
+                ..Default::default()
+            };
+            collection.register_fonts(roboto(), Some(info));
+        };
+        /// How many fonts a new query matches, with `families` set if given.
+        fn matches(
+            collection: &mut Collection,
+            source_cache: &mut SourceCache,
+            families: Option<&[&str]>,
+        ) -> usize {
+            let mut query = collection.query(source_cache);
+            if let Some(families) = families {
+                query.set_families(families.iter().copied());
+            }
+            let mut count = 0;
+            query.matches_with(|_| {
+                count += 1;
+                QueryStatus::Continue
+            });
+            count
+        }
+
+        let mut collection = Collection::new(CollectionOptions {
+            shared: false,
+            system_fonts: false,
+        });
+        let mut source_cache = SourceCache::default();
+        register(&mut collection, "A", FontWeight::NORMAL);
+        register(&mut collection, "A", FontWeight::BOLD);
+
+        // Bold first, then a query that sets no attributes matches the regular font again.
+        {
+            let mut query = collection.query(&mut source_cache);
+            query.set_families(["A"]);
+            query.set_attributes(Attributes {
+                weight: FontWeight::BOLD,
+                ..Default::default()
+            });
+            let mut bold = None;
+            query.matches_with(|font| {
+                bold = Some(font.family.1);
+                QueryStatus::Stop
+            });
+            let mut query = collection.query(&mut source_cache);
+            query.set_families(["A"]);
+            let mut regular = None;
+            query.matches_with(|font| {
+                regular = Some(font.family.1);
+                QueryStatus::Stop
+            });
+            assert_ne!(bold, regular);
+        }
+
+        // A query that sets no families matches nothing, though the last one had some.
+        assert_eq!(matches(&mut collection, &mut source_cache, Some(&["A"])), 1);
+        assert_eq!(matches(&mut collection, &mut source_cache, None), 0);
+
+        // Fonts registered since the last query are found, also in a family it had looked up.
+        assert_eq!(matches(&mut collection, &mut source_cache, Some(&["B"])), 0);
+        register(&mut collection, "B", FontWeight::NORMAL);
+        assert_eq!(matches(&mut collection, &mut source_cache, Some(&["B"])), 1);
+        assert_eq!(matches(&mut collection, &mut source_cache, Some(&["A"])), 1);
+        let digits = UnicodeRangeSet::new([0x30..=0x39, 0x660..=0x669]);
+        let info = FontInfoOverride {
+            family_name: Some("A"),
+            unicode_range: Some(&digits),
+            ..Default::default()
+        };
+        collection.register_fonts(roboto(), Some(info));
+        assert_eq!(matches(&mut collection, &mut source_cache, Some(&["A"])), 2);
     }
 }

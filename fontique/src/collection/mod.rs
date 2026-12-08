@@ -259,6 +259,9 @@ struct Inner {
     #[allow(unused)]
     shared_version: CounterInt,
     fallback_cache: FallbackCache,
+    /// Counts changes to the fonts, generic families and fallbacks, for the state a query keeps
+    /// between queries.
+    generation: u64,
 }
 
 impl Inner {
@@ -272,6 +275,7 @@ impl Inner {
             shared,
             shared_version: 0,
             fallback_cache: FallbackCache::default(),
+            generation: 0,
         }
     }
 
@@ -287,6 +291,7 @@ impl Inner {
 
     /// Load system fonts. If system fonts are already loaded then they will be reloaded.
     fn load_system_fonts(&mut self) {
+        self.generation += 1;
         self.system = Some(System::new());
     }
 
@@ -398,6 +403,7 @@ impl Inner {
         families: impl Iterator<Item = FamilyId>,
     ) {
         self.sync_shared();
+        self.generation += 1;
         #[cfg(feature = "std")]
         if let Some(shared) = &self.shared {
             shared
@@ -421,6 +427,7 @@ impl Inner {
         families: impl Iterator<Item = FamilyId>,
     ) {
         self.sync_shared();
+        self.generation += 1;
         #[cfg(feature = "std")]
         if let Some(shared) = &self.shared {
             shared
@@ -476,6 +483,7 @@ impl Inner {
     ) -> bool {
         self.sync_shared();
         self.fallback_cache.reset();
+        self.generation += 1;
         #[cfg(feature = "std")]
         if let Some(shared) = &self.shared {
             let result = shared.data.lock().unwrap().fallbacks.set(key, families);
@@ -496,6 +504,7 @@ impl Inner {
     ) -> bool {
         self.sync_shared();
         self.fallback_cache.reset();
+        self.generation += 1;
         #[cfg(feature = "std")]
         if let Some(shared) = &self.shared {
             let result = shared.data.lock().unwrap().fallbacks.append(key, families);
@@ -511,6 +520,7 @@ impl Inner {
     /// Loads all fonts that exist in the specified directory(s)
     #[cfg(feature = "std")]
     fn load_fonts_from_paths(&mut self, paths: impl IntoIterator<Item = impl AsRef<Path>>) {
+        self.generation += 1;
         #[cfg(feature = "std")]
         if let Some(shared) = &self.shared {
             shared.data.lock().unwrap().load_fonts_from_paths(paths);
@@ -531,6 +541,7 @@ impl Inner {
         data: Blob<u8>,
         info_override: Option<FontInfoOverride<'_>>,
     ) -> Vec<(FamilyId, Vec<FontInfo>)> {
+        self.generation += 1;
         #[cfg(feature = "std")]
         if let Some(shared) = &self.shared {
             let result = shared
@@ -557,6 +568,7 @@ impl Inner {
         style: FontStyle,
         weight: FontWeight,
     ) -> bool {
+        self.generation += 1;
         #[cfg(feature = "std")]
         if let Some(shared) = &self.shared {
             let result = shared
@@ -581,6 +593,7 @@ impl Inner {
     /// [`Self::register_fonts`], and unsets all previously-set generic families
     /// and fallbacks. This will not remove any system fonts.
     fn clear(&mut self) {
+        self.generation += 1;
         #[cfg(feature = "std")]
         if let Some(shared) = &self.shared {
             shared.data.lock().unwrap().clear();
@@ -601,6 +614,7 @@ impl Inner {
                 // of changes.
                 self.data = shared.data.lock().unwrap().clone();
                 self.shared_version = version;
+                self.generation += 1;
                 self.fallback_cache.reset();
             }
         }
